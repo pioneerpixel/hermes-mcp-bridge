@@ -1,0 +1,26 @@
+# Copy to config.toml and edit. Point HERMES_BRIDGE_CONFIG at another path if you like.
+
+# Which backend runs tasks: "fake" (in memory, for trying things out) or
+# "hermes-oneshot" (runs `hermes chat` once per task as a subprocess).
+backend = "fake"
+
+# Repos Claude is allowed to hand to Hermes: name = path on the Hermes machine.
+# Anything not listed here is refused. Start small to keep the blast radius small.
+[repos]
+repo-a = "<PATH_TO_REPO_A>"
+repo-b = "<PATH_TO_REPO_B>"
+
+[hermes]
+# Only used by the hermes-oneshot backend.
+# Folder for per-task runs (prompt.txt, run.log, meta.json). Relative to where you start the server.
+runs_dir = "runs"
+# The command, as an argument list (no shell). Placeholders: {prompt_file}, {repo_path}, {task_id}.
+# Flags changed around Hermes v0.21: check `hermes chat --help` and adjust.
+command = ["hermes", "chat", "--oneshot", "-Q", "--query-file", "{prompt_file}"]
+# Devlog file inside each repo, split on dated headings like "## 2026-12-12".
+devlog_file = "DEVLOG.md"
+
+# Where the server listens. Keep 127.0.0.1 until auth is in place.
+[server]
+host = "127.0.0.1"
+port = 8000

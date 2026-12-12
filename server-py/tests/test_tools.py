@@ -1,0 +1,81 @@
+"""Calls the tools through the real MCP client, connected in-process (no network)."""
+
+import unittest
+from datetime import date
+
+from mcp import Client
+
+from hermes_bridge.backend import FakeHermesBackend
+from hermes_bridge.config import Config
+from hermes_bridge.server import build_server
+
+REPO = "repo-a"
+DEVLOG = {REPO: [(date(2026, 12, 1), "set up CI"), (date(2026, 12, 10), "added parser")]}
+
+
+class ToolTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        config = Config(repos={REPO: "/tmp/repo-a"})
+        self.server = build_server(config, FakeHermesBackend(devlog=DEVLOG))
+
+    async def test_lists_three_tools_with_schemas(self):
+        async with Client(self.server) as client:
+            tools = {t.name: t for t in (await client.list_tools()).tools}
+        self.assertEqual(set(tools), {"start_task", "task_status", "read_devlog"})
+        self.assertEqual(tools["start_task"].input_schema["required"], ["repo", "prompt"])
+
+    async def test_start_then_poll_to_success(self):
+        async with Client(self.server) as client:
+            started = await client.call_tool("start_task", {"repo": REPO, "prompt": "add a README"})
+            self.assertFalse(started.is_error)
+            task_id = started.structured_content["task_id"]
+            states = []
+            for _ in range(3):
+                r = await client.call_tool("task_status", {"task_id": task_id})
+                states.append(r.structured_content["state"])
+        self.assertEqual(states, ["running", "succeeded", "succeeded"])
+
+    async def test_failed_path(self):
+        async with Client(self.server) as client:
+            r = await client.call_tool("start_task", {"repo": REPO, "prompt": "FAIL please"})
+            tid = r.structured_content["task_id"]
+            await client.call_tool("task_status", {"task_id": tid})
+            r = await client.call_tool("task_status", {"task_id": tid})
+        self.assertEqual(r.structured_content["state"], "failed")
+
+    async def test_repo_not_on_allowlist_is_refused(self):
+        async with Client(self.server) as client:
+            r = await client.call_tool("start_task", {"repo": "someone/else", "prompt": "x"})
+        self.assertTrue(r.is_error)
+        self.assertIn("allowlist", r.content[0].text)
+
+    async def test_bad_inputs_are_refused(self):
+        async with Client(self.server) as client:
+            empty = await client.call_tool("start_task", {"repo": REPO, "prompt": ""})
+            bad_id = await client.call_tool("task_status", {"task_id": "../etc/passwd"})
+            unknown = await client.call_tool("task_status", {"task_id": "0" * 32})
+            backwards = await client.call_tool(
+                "read_devlog", {"repo": REPO, "since": "2026-12-10", "until": "2026-12-01"})
+        for r in (empty, bad_id, unknown, backwards):
+            self.assertTrue(r.is_error)
+
+    async def test_read_devlog_date_range(self):
+        async with Client(self.server) as client:
+            r = await client.call_tool(
+                "read_devlog", {"repo": REPO, "since": "2026-12-05", "until": "2026-12-31"})
+        text = r.content[0].text
+        self.assertIn("added parser", text)
+        self.assertNotIn("set up CI", text)
+
+
+class ConfigTests(unittest.TestCase):
+    def test_example_config_allows_only_two_repos(self):
+        from pathlib import Path
+        from hermes_bridge.config import load_config
+        cfg = load_config(Path(__file__).resolve().parent.parent / "config.example.toml")
+        self.assertEqual(cfg.allowed_repos, {"repo-a", "repo-b"})
+        self.assertEqual((cfg.host, cfg.port), ("127.0.0.1", 8000))
+
+
+if __name__ == "__main__":
+    unittest.main()

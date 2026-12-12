@@ -1,0 +1,108 @@
+# Authelia configuration template for hermes-bridge.
+# Copy to configuration.yml (git-ignored) and replace every <PLACEHOLDER>.
+# Secrets are NOT in this file: they come from files named in secrets.env
+# and from the `secret` template function below.
+#
+# Option names checked against authelia.com docs on 2026-12-12 unless marked
+# "UNCONFIRMED". Run `authelia config validate` (or start once) to be sure.
+#
+# Placeholders:
+#   <AUTH_HOST>      host Authelia is served on, e.g. auth.example.com
+#   <COOKIE_DOMAIN>  parent domain for the session cookie, e.g. example.com
+#   <MCP_URL>        the bridge's exact MCP URL: lowercase host, no trailing
+#                    slash, e.g. https://mcp.example.com/mcp. Must match, character
+#                    for character, the resource Claude sends (RFC 8707) and the
+#                    bridge's resource_server_url.
+#   <CLAUDE_CLIENT_ID>  any id you pick (RFC 3986 unreserved chars); type the same
+#                    value into Claude's custom connector settings.
+#   <SECRETS_DIR>    absolute path of the secrets folder (see generate-secrets.sh)
+#   <DATA_DIR>       absolute path for the sqlite DB and notifications file
+
+server:
+  address: 'tcp://127.0.0.1:9091/'   # behind your TLS reverse proxy
+
+log:
+  level: 'info'
+
+totp:
+  issuer: '<AUTH_HOST>'              # UNCONFIRMED key name in current docs
+
+authentication_backend:
+  file:                              # one user, file-based (UNCONFIRMED key names)
+    path: '<SECRETS_DIR>/users_database.yml'
+    password:
+      algorithm: 'argon2'
+
+access_control:
+  # Nothing is protected by forward-auth; OIDC clients use their own
+  # authorization_policy. UNCONFIRMED: whether 'deny' with no rules logs a warning.
+  default_policy: 'deny'
+
+session:
+  # secret: from AUTHELIA_SESSION_SECRET_FILE (secrets.env)
+  # No redis section, so Authelia keeps sessions in memory (local, single node).
+  cookies:
+    - domain: '<COOKIE_DOMAIN>'
+      authelia_url: 'https://<AUTH_HOST>'
+
+storage:
+  # encryption_key: from AUTHELIA_STORAGE_ENCRYPTION_KEY_FILE (secrets.env)
+  local:                             # sqlite (UNCONFIRMED key names)
+    path: '<DATA_DIR>/db.sqlite3'
+
+notifier:
+  # One-time codes (e.g. TOTP enrolment) are written here instead of emailed.
+  filesystem:                        # UNCONFIRMED key names
+    filename: '<DATA_DIR>/notification.txt'
+
+identity_providers:
+  oidc:
+    # hmac_secret: from AUTHELIA_IDENTITY_PROVIDERS_OIDC_HMAC_SECRET_FILE (secrets.env)
+    enforce_pkce: 'always'
+    jwks:
+      # Authelia requires at least one RSA key with RS256 (used for ID tokens).
+      - algorithm: 'RS256'
+        use: 'sig'
+        key: {{ secret "<SECRETS_DIR>/oidc/jwks/rs256.private.pem" | mindent 10 "|" | msquote }}
+      # ECDSA P-256 key used to sign JWT access tokens (ES256).
+      - algorithm: 'ES256'
+        use: 'sig'
+        key: {{ secret "<SECRETS_DIR>/oidc/jwks/es256.private.pem" | mindent 10 "|" | msquote }}
+      # Ed25519 ('Ed25519' / deprecated 'EdDSA') appears in the docs' algorithm list,
+      # but its key format isn't described there. UNCONFIRMED, so ES256 is used instead.
+    clients:
+      - client_id: '<CLAUDE_CLIENT_ID>'
+        client_name: 'Claude (hermes-bridge)'
+        public: true                         # no secret; token_endpoint_auth_method none
+        token_endpoint_auth_method: 'none'
+        authorization_policy: 'two_factor'   # 'one_factor' is simpler for a first test
+        consent_mode: 'explicit'
+        require_pkce: true
+        pkce_challenge_method: 'S256'
+        redirect_uris:
+          - 'https://claude.ai/api/mcp/auth_callback'
+        audience:
+          - '<MCP_URL>'
+        # explicit: the client must request the audience (Claude sends `resource`).
+        # Fallback if tokens come back without the audience: 'implicit', which
+        # grants all allowed audiences when none is requested.
+        requested_audience_mode: 'explicit'
+        # offline_access is how Authelia hands out refresh tokens.
+        # UNCONFIRMED: which scopes Claude requests; match the bridge's scopes_supported.
+        scopes:
+          - 'openid'
+          - 'offline_access'
+        grant_types:
+          - 'authorization_code'
+          - 'refresh_token'
+        response_types:
+          - 'code'
+        access_token_signed_response_alg: 'ES256'   # JWT access tokens (RFC 9068)
+        id_token_signed_response_alg: 'RS256'
+
+      # Optional: confidential client instead of public. Store only a hash here:
+      #   client_secret: '<CLIENT_SECRET_PBKDF2_HASH>'
+      #   public: false
+      #   token_endpoint_auth_method: 'client_secret_post'   # or client_secret_basic
+      # Generate with: authelia crypto hash generate pbkdf2 --variant sha512 --random
+      # (UNCONFIRMED flags) and give Claude the plain secret, never the hash.

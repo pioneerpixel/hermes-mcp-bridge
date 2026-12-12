@@ -1,0 +1,37 @@
+# Real config and secrets stay on your machine. Templates and *.example files are committed.
+
+# hermes-bridge server
+server-py/config.toml
+server-py/runs/
+server-py/.venv/
+
+# Authelia
+deploy/authelia/configuration.yml
+deploy/authelia/secrets.env
+deploy/authelia/secrets/
+deploy/authelia/data/
+**/users_database.yml
+*.sqlite3
+*.sqlite3-*
+notification.txt
+
+# Keys anywhere, just in case
+*.pem
+*.key
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+
+# Bundles
+*.tar.gz
+
+# Logs and run output
+logs/
+*.log
+.pytest_cache/
+
+# Local env files
+.env
+.env.*

@@ -1,0 +1,2 @@
+# Official MCP Python SDK. Tested with 2.3.0 (in 2.x, FastMCP is called MCPServer).
+mcp>=2.3,<3

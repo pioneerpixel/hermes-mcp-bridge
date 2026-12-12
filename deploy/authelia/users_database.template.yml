@@ -1,0 +1,9 @@
+# Copy to <SECRETS_DIR>/users_database.yml (git-ignored), chmod 600.
+# Paste the argon2 hash that generate-secrets.sh prints. Never put the plain password here.
+users:
+  <USERNAME>:
+    disabled: false
+    displayname: '<DISPLAY_NAME>'
+    password: '<ARGON2_HASH>'
+    email: '<EMAIL>'
+    groups: []
