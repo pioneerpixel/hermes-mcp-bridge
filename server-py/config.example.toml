@@ -24,3 +24,6 @@ devlog_file = "DEVLOG.md"
 [server]
 host = "127.0.0.1"
 port = 8000
+# On Ctrl+C or SIGTERM, wait this many seconds for open connections, then drop
+# them and exit. Open MCP streams would otherwise keep the server from stopping.
+shutdown_timeout = 5

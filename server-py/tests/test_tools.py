@@ -1,6 +1,7 @@
 """Calls the tools through the real MCP client, connected in-process (no network)."""
 
 import unittest
+from pathlib import Path
 from datetime import date
 
 from mcp import Client
@@ -115,6 +116,16 @@ class ConfigTests(unittest.TestCase):
         cfg = load_config(Path(__file__).resolve().parent.parent / "config.example.toml")
         self.assertEqual(cfg.allowed_repos, {"repo-a", "repo-b"})
         self.assertEqual((cfg.host, cfg.port), ("127.0.0.1", 8000))
+        self.assertEqual(cfg.shutdown_timeout, 5)
+
+    def test_shutdown_timeout_must_be_positive(self):
+        import tempfile
+        from hermes_bridge.config import load_config
+        with tempfile.NamedTemporaryFile("w", suffix=".toml", delete=False) as f:
+            f.write("[server]\nshutdown_timeout = 0\n")
+        self.addCleanup(lambda: Path(f.name).unlink())
+        with self.assertRaises(ValueError):
+            load_config(f.name)
 
 
 if __name__ == "__main__":

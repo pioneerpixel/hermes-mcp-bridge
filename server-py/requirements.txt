@@ -1,2 +1,4 @@
 # Official MCP Python SDK. Tested with 2.3.0 (in 2.x, FastMCP is called MCPServer).
 mcp>=2.3,<3
+# Comes with mcp; listed because server.py uses it directly. timeout_graceful_shutdown needs >=0.22.
+uvicorn>=0.22

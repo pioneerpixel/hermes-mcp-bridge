@@ -18,11 +18,12 @@ server-py/
     server.py    # the MCP server and its three tools
     backend.py         # HermesBackend interface + FakeHermesBackend (in memory)
     hermes_oneshot.py  # HermesOneshotBackend: runs `hermes chat` once per task
-    config.py          # reads config.toml (backend, allowlist, host, port)
+    config.py          # reads config.toml (backend, allowlist, host, port, shutdown)
   tests/test_tools.py           # the tools, through the MCP client, on the fake
   tests/test_hermes_oneshot.py  # the real backend, with a stub script as Hermes
+  tests/test_shutdown.py        # SIGTERM exits within the time limit
   config.example.toml
-  requirements.txt  # mcp>=2.3,<3 (tested on 2.3.0, Python 3.13)
+  requirements.txt  # mcp>=2.3,<3 and uvicorn (tested on 2.3.0, Python 3.13)
 ```
 
 ## Run it
@@ -35,10 +36,29 @@ cp config.example.toml config.toml   # then fill in the two repo paths
 python3 -m hermes_bridge.server      # listens on http://127.0.0.1:8000/mcp
 ```
 
-Run the tests (in-process client, no network):
+Run the tests (in-process client; the shutdown test starts a server on a
+free local port):
 
 ```
 python3 -m unittest discover -v
+```
+
+### Stopping it
+
+Ctrl+C or SIGTERM stops new connections, waits up to `shutdown_timeout`
+seconds (default 5, in `[server]` of `config.toml`) for open ones, then drops
+them and exits. Without a limit, a client that keeps a stream open, such as
+Claude Code or MCP Inspector, can keep the server from ever exiting. The server
+runs the app under uvicorn itself (`make_http_server` in `server.py`) because
+`MCPServer.run()` has no shutdown option.
+
+Under systemd, also set a stop timeout a little above `shutdown_timeout`, as a
+backstop in case something else hangs:
+
+```
+[Service]
+KillSignal=SIGTERM
+TimeoutStopSec=15
 ```
 
 ## The tools

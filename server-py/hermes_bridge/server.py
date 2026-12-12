@@ -12,6 +12,7 @@ import re
 from datetime import date
 from typing import Annotated, Literal
 
+import uvicorn
 from pydantic import BaseModel, Field
 
 from mcp.server.mcpserver import MCPServer
@@ -171,11 +172,33 @@ def make_backend(config: Config) -> HermesBackend:
     return FakeHermesBackend()
 
 
+def make_http_server(server: MCPServer, config: Config) -> uvicorn.Server:
+    """Wraps the MCP app in uvicorn with a bounded graceful shutdown.
+
+    MCPServer.run("streamable-http") takes no shutdown option, and plain uvicorn
+    waits for every open connection to close before it exits. A client that keeps
+    a stream open (Claude Code, MCP Inspector) or a slow request would make Ctrl+C
+    or systemctl stop hang. With timeout_graceful_shutdown, uvicorn stops accepting
+    connections, waits up to config.shutdown_timeout seconds, then cancels what is
+    left and runs the app's own shutdown (which closes the MCP sessions).
+    """
+    # Streamable HTTP: one endpoint (/mcp) that takes JSON-RPC over POST.
+    app = server.streamable_http_app(host=config.host)
+    return uvicorn.Server(
+        uvicorn.Config(
+            app,
+            host=config.host,
+            port=config.port,
+            log_level=server.settings.log_level.lower(),
+            timeout_graceful_shutdown=config.shutdown_timeout,
+        )
+    )
+
+
 def main() -> None:
     config = load_config()
     server = build_server(config, make_backend(config))
-    # Streamable HTTP: one endpoint (/mcp) that takes JSON-RPC over POST.
-    server.run("streamable-http", host=config.host, port=config.port)
+    make_http_server(server, config).run()
 
 
 if __name__ == "__main__":
