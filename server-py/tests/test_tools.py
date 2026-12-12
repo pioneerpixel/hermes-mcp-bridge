@@ -63,7 +63,8 @@ class ToolTests(unittest.IsolatedAsyncioTestCase):
         async with Client(self.server) as client:
             r = await client.call_tool(
                 "read_devlog", {"repo": REPO, "since": "2026-12-05", "until": "2026-12-31"})
-        text = r.content[0].text
+        text = r.structured_content["text"]
+        self.assertEqual(r.structured_content["status"], "ok")
         self.assertIn("added parser", text)
         self.assertNotIn("set up CI", text)
 
@@ -72,18 +73,39 @@ class ToolTests(unittest.IsolatedAsyncioTestCase):
             both = await client.call_tool("read_devlog", {"repo": REPO})
             latest = await client.call_tool("read_devlog", {"repo": REPO, "limit": 1})
             too_many = await client.call_tool("read_devlog", {"repo": REPO, "limit": 101})
-        self.assertIn("set up CI", both.content[0].text)
-        self.assertIn("added parser", both.content[0].text)
-        self.assertIn("added parser", latest.content[0].text)
-        self.assertNotIn("set up CI", latest.content[0].text)
+        self.assertIn("set up CI", both.structured_content["text"])
+        self.assertIn("added parser", both.structured_content["text"])
+        self.assertIn("added parser", latest.structured_content["text"])
+        self.assertNotIn("set up CI", latest.structured_content["text"])
         self.assertTrue(too_many.is_error)
 
     async def test_read_devlog_range_ignores_limit(self):
         async with Client(self.server) as client:
             r = await client.call_tool(
                 "read_devlog", {"repo": REPO, "since": "2026-11-01", "until": "2026-12-31", "limit": 1})
-        self.assertIn("set up CI", r.content[0].text)
-        self.assertIn("added parser", r.content[0].text)
+        self.assertIn("set up CI", r.structured_content["text"])
+        self.assertIn("added parser", r.structured_content["text"])
+
+    async def test_read_devlog_empty_results_say_why(self):
+        config = Config(repos={REPO: "/tmp/repo-a", "repo-b": "/tmp/repo-b", "repo-c": "/tmp/repo-c"})
+        backend = FakeHermesBackend(devlog={**DEVLOG, "repo-b": []})  # repo-c has no devlog at all
+        async with Client(build_server(config, backend)) as client:
+            missing = await client.call_tool("read_devlog", {"repo": "repo-c"})
+            empty = await client.call_tool("read_devlog", {"repo": "repo-b", "since": "2000-01-01"})
+            out_of_range = await client.call_tool(
+                "read_devlog", {"repo": REPO, "since": "2025-01-01", "until": "2025-12-31"})
+        self.assertEqual(missing.structured_content["status"], "missing")
+        self.assertIn("won't help", missing.structured_content["message"])
+        self.assertEqual(empty.structured_content["status"], "empty")
+        self.assertIn("won't help", empty.structured_content["message"])
+        r = out_of_range.structured_content
+        self.assertEqual(r["status"], "none_in_range")
+        self.assertEqual((r["first_date"], r["last_date"], r["text"]), ("2026-12-01", "2026-12-10", ""))
+
+    async def test_repo_schema_lists_allowed_repos(self):
+        async with Client(self.server) as client:
+            tools = {t.name: t for t in (await client.list_tools()).tools}
+        self.assertIn(REPO, tools["read_devlog"].input_schema["properties"]["repo"]["description"])
 
 
 class ConfigTests(unittest.TestCase):

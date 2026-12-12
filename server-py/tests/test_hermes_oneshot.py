@@ -80,6 +80,11 @@ class OneshotTests(unittest.IsolatedAsyncioTestCase):
         entries = self.backend.read_devlog("repo-a", date(2026, 12, 5), None)
         self.assertEqual(entries, [(date(2026, 12, 10), "added parser")])
 
+    def test_devlog_exists_checks_the_file(self):
+        self.assertTrue(self.backend.devlog_exists("repo-a"))
+        (self.repo / "DEVLOG.md").unlink()
+        self.assertFalse(self.backend.devlog_exists("repo-a"))
+
     def test_make_backend_follows_config(self):
         self.assertEqual(type(make_backend(Config())).__name__, "FakeHermesBackend")
         cfg = Config(repos={}, backend="hermes-oneshot", hermes={"runs_dir": str(self.tmp / "r3")})

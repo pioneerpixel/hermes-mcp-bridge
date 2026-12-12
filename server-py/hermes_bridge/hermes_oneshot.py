@@ -82,6 +82,9 @@ class HermesOneshotBackend:
             log.append(meta["note"])
         return TaskInfo(task_id, meta["repo"], "", state=meta["state"], log=log)
 
+    def devlog_exists(self, repo: str) -> bool:
+        return (Path(self._repos[repo]) / self._devlog_file).is_file()
+
     def read_devlog(self, repo: str, since: date | None, until: date | None) -> list[tuple[date, str]]:
         """Reads <repo>/<devlog_file> and splits it on dated headings like '## 2026-12-12'.
         Adjust once the real devlog format is confirmed."""

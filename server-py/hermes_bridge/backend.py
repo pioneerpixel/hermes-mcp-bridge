@@ -38,6 +38,10 @@ class HermesBackend(Protocol):
         """Return (day, entry) pairs for the repo, oldest first."""
         ...
 
+    def devlog_exists(self, repo: str) -> bool:
+        """True if the repo has a devlog at all, even an empty one."""
+        ...
+
 
 class FakeHermesBackend:
     """In-memory stand-in. Each status poll moves a task one step forward:
@@ -68,6 +72,9 @@ class FakeHermesBackend:
                 task.state = "succeeded"
                 task.log.append("done, devlog updated (fake)")
         return task
+
+    def devlog_exists(self, repo: str) -> bool:
+        return repo in self._devlog
 
     def read_devlog(self, repo: str, since: date | None, until: date | None) -> list[tuple[date, str]]:
         entries = sorted(self._devlog.get(repo, []))

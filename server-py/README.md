@@ -47,7 +47,7 @@ python3 -m unittest discover -v
 |---|---|---|
 | `start_task` | `repo` (`repo-a` or `repo-b` by default), `prompt` (1 to 8000 chars) | `{task_id}` straight away |
 | `task_status` | `task_id` (32 hex chars) | `{task_id, state, last_log_lines}`; state is `queued`, `running`, `succeeded` or `failed` |
-| `read_devlog` | `repo`, optional `since` / `until` (YYYY-MM-DD, inclusive), optional `limit` (1 to 100, default 20) | devlog text, oldest first. No dates: the latest `limit` entries. With dates: every entry in the range (`limit` ignored) |
+| `read_devlog` | `repo`, optional `since` / `until` (YYYY-MM-DD, inclusive), optional `limit` (1 to 100, default 20) | `{status, message, entry_count, first_date, last_date, text}`. No dates: the latest `limit` entries. With dates: every entry in the range (`limit` ignored). `status` is `ok`, `missing` (no devlog file), `empty` (no dated entries) or `none_in_range` (entries exist, see `first_date`/`last_date`) |
 
 Long jobs use start-then-poll: Claude calls `start_task`, then `task_status`
 until it reads `succeeded` or `failed`. The fake backend moves a task one step
@@ -56,7 +56,8 @@ per poll (queued, running, succeeded), and a prompt containing `FAIL` ends in
 
 Bad input comes back as a tool error (`isError: true`) with a plain message
 Claude can read and correct: a repo off the allowlist, an empty prompt, a
-malformed or unknown task id, `since` after `until`.
+malformed or unknown task id, `since` after `until`. The `repo` field's description lists
+the allowed repo names, so Claude doesn't have to guess them.
 
 ## Poke it by hand
 

@@ -5,11 +5,12 @@ Claude only ever calls in. Hermes never calls Claude.
 Run:  python3 -m hermes_bridge.server
 """
 
-from __future__ import annotations
+# No `from __future__ import annotations` here: the tools' type hints use repo_help,
+# a local built from the allowlist, and the SDK can only read it if hints aren't strings.
 
 import re
 from datetime import date
-from typing import Annotated
+from typing import Annotated, Literal
 
 from pydantic import BaseModel, Field
 
@@ -44,10 +45,23 @@ class TaskStatusResult(BaseModel):
     last_log_lines: list[str] = Field(description=f"Up to {MAX_LOG_LINES} most recent log lines, oldest first.")
 
 
+class DevlogResult(BaseModel):
+    status: Literal["ok", "missing", "empty", "none_in_range"] = Field(
+        description="ok: entries returned. missing: the repo has no devlog file. empty: the file "
+                    "has no dated entries. none_in_range: entries exist, but none in the dates asked.")
+    message: str = Field(description="One line saying what happened and whether retrying can help.")
+    entry_count: int = Field(description="How many entries are in text.")
+    first_date: date | None = Field(description="Oldest dated entry in the whole devlog, if any.")
+    last_date: date | None = Field(description="Newest dated entry in the whole devlog, if any.")
+    text: str = Field(description="The entries as '## YYYY-MM-DD' sections, oldest first. Empty unless status is ok.")
+
+
 def build_server(config: Config, backend: HermesBackend | None = None) -> MCPServer:
     """Build the server. Tests pass their own backend; main() uses the fake for now."""
     backend = backend or FakeHermesBackend()
     mcp = MCPServer(name="hermes-bridge", version="0.1.0", instructions=INSTRUCTIONS)
+    repo_help = ("Repo name. Allowed: " + ", ".join(sorted(config.allowed_repos)) + "."
+                 if config.allowed_repos else "Repo name from the server's allowlist.")
 
     def check_repo(repo: str) -> str:
         repo = repo.strip()
@@ -65,7 +79,7 @@ def build_server(config: Config, backend: HermesBackend | None = None) -> MCPSer
         ),
     )
     def start_task(
-        repo: Annotated[str, Field(description="Repo name from the server's allowlist, e.g. repo-a.")],
+        repo: Annotated[str, Field(description=repo_help)],
         prompt: Annotated[str, Field(description="What Hermes should do, in plain language.",
                                      min_length=1, max_length=MAX_PROMPT_CHARS)],
     ) -> StartTaskResult:
@@ -102,28 +116,46 @@ def build_server(config: Config, backend: HermesBackend | None = None) -> MCPSer
             "Read the devlog Hermes keeps for one allowed repo. With no dates, returns the most "
             f"recent `limit` dated entries (default {DEFAULT_DEVLOG_ENTRIES}, max {MAX_DEVLOG_ENTRIES}), "
             "oldest first. With since and/or until (inclusive, YYYY-MM-DD), returns every entry "
-            "in that range and ignores limit."
+            "in that range and ignores limit. Check `status`: if it is missing or empty, the repo "
+            "has nothing to read and other dates won't help. If it is none_in_range, first_date "
+            "and last_date show what range does have entries. To get the latest entries, call "
+            "with no dates."
         ),
     )
     def read_devlog(
-        repo: Annotated[str, Field(description="Repo name from the server's allowlist, e.g. repo-a.")],
+        repo: Annotated[str, Field(description=repo_help)],
         since: Annotated[date | None, Field(description="First day to include, YYYY-MM-DD.")] = None,
         until: Annotated[date | None, Field(description="Last day to include, YYYY-MM-DD.")] = None,
         limit: Annotated[int, Field(description="With no dates: how many of the most recent entries "
                                                 "to return.", ge=1, le=MAX_DEVLOG_ENTRIES)] = DEFAULT_DEVLOG_ENTRIES,
-    ) -> str:
+    ) -> DevlogResult:
         repo = check_repo(repo)
         if since and until and since > until:
             raise ToolError("since is after until")
+
+        def result(status, message, entries=(), everything=()):
+            return DevlogResult(
+                status=status, message=message, entry_count=len(entries),
+                first_date=everything[0][0] if everything else None,
+                last_date=everything[-1][0] if everything else None,
+                text="\n\n".join(f"## {d.isoformat()}\n{t}" for d, t in entries))
+
+        if not backend.devlog_exists(repo):
+            return result("missing", f"{repo} has no devlog file yet. Retrying with other dates won't help.")
+        everything = backend.read_devlog(repo, None, None)  # oldest first
+        if not everything:
+            return result("empty", f"{repo}'s devlog has no dated entries yet. "
+                                   "Retrying with other dates won't help.")
         if since is None and until is None:
-            entries = backend.read_devlog(repo, None, None)[-limit:]  # oldest first, so keep the tail
-            if not entries:
-                return f"No devlog entries for {repo} yet."
+            entries = everything[-limit:]
         else:
             entries = backend.read_devlog(repo, since, until)
             if not entries:
-                return f"No devlog entries for {repo} in that range."
-        return "\n\n".join(f"## {d.isoformat()}\n{text}" for d, text in entries)
+                return result("none_in_range",
+                              f"{repo}'s devlog has entries from {everything[0][0]} to {everything[-1][0]}, "
+                              "but none in the dates asked. Call with no dates for the latest entries.",
+                              everything=everything)
+        return result("ok", f"{len(entries)} entries from {repo}'s devlog.", entries, everything)
 
     return mcp
 
