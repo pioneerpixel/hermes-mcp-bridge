@@ -14,6 +14,7 @@ the list goes straight to the OS as argv.
 from __future__ import annotations
 
 import json
+import os
 import re
 import subprocess
 import time
@@ -28,14 +29,20 @@ LOG_TAIL_BYTES = 16_000
 DEVLOG_HEADING = re.compile(r"^#+\s*(\d{4}-\d{2}-\d{2})\b.*$", re.MULTILINE)
 
 
+def expand_path(path: str | Path) -> Path:
+    """Expands ~ and $VARS. Path() does neither, so '~/code/repo' would otherwise be
+    looked up as a folder literally named '~' under the server's working directory."""
+    return Path(os.path.expandvars(os.path.expanduser(str(path).strip())))
+
+
 class HermesOneshotBackend:
     def __init__(self, repos: dict[str, str], runs_dir: str | Path,
                  command: list[str] | None = None, devlog_file: str = "DEVLOG.md"):
-        self._repos = repos
+        self._repos = {name: str(expand_path(path)) for name, path in repos.items()}
         self._runs = Path(runs_dir)
         self._runs.mkdir(parents=True, exist_ok=True)
         self._command = list(command or DEFAULT_COMMAND)
-        self._devlog_file = devlog_file
+        self._devlog_file = str(devlog_file).strip()
         self._procs: dict[str, subprocess.Popen] = {}
 
     # --- HermesBackend methods -------------------------------------------
@@ -83,13 +90,16 @@ class HermesOneshotBackend:
         return TaskInfo(task_id, meta["repo"], "", state=meta["state"], log=log)
 
     def devlog_exists(self, repo: str) -> bool:
-        return (Path(self._repos[repo]) / self._devlog_file).is_file()
+        return self._devlog_path(repo).is_file()
+
+    def devlog_location(self, repo: str) -> str:
+        return str(self._devlog_path(repo))
 
     def read_devlog(self, repo: str, since: date | None, until: date | None) -> list[tuple[date, str]]:
         """Reads <repo>/<devlog_file> and splits it on dated headings like '## 2026-12-12'.
         Adjust once the real devlog format is confirmed."""
-        path = Path(self._repos[repo]) / self._devlog_file
-        if not path.exists():
+        path = self._devlog_path(repo)
+        if not path.is_file():
             return []
         text = path.read_text(encoding="utf-8", errors="replace")
         heads = list(DEVLOG_HEADING.finditer(text))
@@ -102,6 +112,20 @@ class HermesOneshotBackend:
         return sorted(entries)
 
     # --- helpers -----------------------------------------------------------
+
+    def _devlog_path(self, repo: str) -> Path:
+        """<repo path>/<devlog_file>, with ~ and $VARS expanded. An absolute devlog_file is
+        used as is. If the exact name isn't there, a file whose name differs only in case
+        (devlog.md vs DEVLOG.md) is used instead, since Linux paths are case-sensitive."""
+        path = Path(self._repos[repo]) / expand_path(self._devlog_file)
+        if path.is_file():
+            return path
+        try:
+            matches = sorted(p for p in path.parent.iterdir()
+                             if p.name.lower() == path.name.lower() and p.is_file())
+        except OSError:
+            matches = []
+        return matches[0] if matches else path
 
     @staticmethod
     def _fill(arg: str, subs: dict[str, str]) -> str:
