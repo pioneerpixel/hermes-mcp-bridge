@@ -47,7 +47,7 @@ python3 -m unittest discover -v
 |---|---|---|
 | `start_task` | `repo` (`repo-a` or `repo-b` by default), `prompt` (1 to 8000 chars) | `{task_id}` straight away |
 | `task_status` | `task_id` (32 hex chars) | `{task_id, state, last_log_lines}`; state is `queued`, `running`, `succeeded` or `failed` |
-| `read_devlog` | `repo`, optional `since` / `until` (YYYY-MM-DD, inclusive) | devlog text; last 7 days if no dates |
+| `read_devlog` | `repo`, optional `since` / `until` (YYYY-MM-DD, inclusive), optional `limit` (1 to 100, default 20) | devlog text, oldest first. No dates: the latest `limit` entries. With dates: every entry in the range (`limit` ignored) |
 
 Long jobs use start-then-poll: Claude calls `start_task`, then `task_status`
 until it reads `succeeded` or `failed`. The fake backend moves a task one step

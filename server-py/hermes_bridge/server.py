@@ -8,7 +8,7 @@ Run:  python3 -m hermes_bridge.server
 from __future__ import annotations
 
 import re
-from datetime import date, timedelta
+from datetime import date
 from typing import Annotated
 
 from pydantic import BaseModel, Field
@@ -21,6 +21,8 @@ from .config import Config, load_config
 
 MAX_PROMPT_CHARS = 8000
 MAX_LOG_LINES = 20
+DEFAULT_DEVLOG_ENTRIES = 20
+MAX_DEVLOG_ENTRIES = 100
 TASK_ID_RE = re.compile(r"^[0-9a-f]{32}$")
 
 INSTRUCTIONS = (
@@ -97,23 +99,30 @@ def build_server(config: Config, backend: HermesBackend | None = None) -> MCPSer
     @mcp.tool(
         title="Read a repo's Hermes devlog",
         description=(
-            "Read the devlog Hermes keeps for one allowed repo, optionally limited to a date "
-            "range (inclusive, YYYY-MM-DD). With no dates, returns the last 7 days."
+            "Read the devlog Hermes keeps for one allowed repo. With no dates, returns the most "
+            f"recent `limit` dated entries (default {DEFAULT_DEVLOG_ENTRIES}, max {MAX_DEVLOG_ENTRIES}), "
+            "oldest first. With since and/or until (inclusive, YYYY-MM-DD), returns every entry "
+            "in that range and ignores limit."
         ),
     )
     def read_devlog(
         repo: Annotated[str, Field(description="Repo name from the server's allowlist, e.g. repo-a.")],
         since: Annotated[date | None, Field(description="First day to include, YYYY-MM-DD.")] = None,
         until: Annotated[date | None, Field(description="Last day to include, YYYY-MM-DD.")] = None,
+        limit: Annotated[int, Field(description="With no dates: how many of the most recent entries "
+                                                "to return.", ge=1, le=MAX_DEVLOG_ENTRIES)] = DEFAULT_DEVLOG_ENTRIES,
     ) -> str:
         repo = check_repo(repo)
-        if since is None and until is None:
-            since = date.today() - timedelta(days=7)
         if since and until and since > until:
             raise ToolError("since is after until")
-        entries = backend.read_devlog(repo, since, until)
-        if not entries:
-            return f"No devlog entries for {repo} in that range."
+        if since is None and until is None:
+            entries = backend.read_devlog(repo, None, None)[-limit:]  # oldest first, so keep the tail
+            if not entries:
+                return f"No devlog entries for {repo} yet."
+        else:
+            entries = backend.read_devlog(repo, since, until)
+            if not entries:
+                return f"No devlog entries for {repo} in that range."
         return "\n\n".join(f"## {d.isoformat()}\n{text}" for d, text in entries)
 
     return mcp

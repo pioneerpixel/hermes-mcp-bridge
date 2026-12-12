@@ -67,6 +67,24 @@ class ToolTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("added parser", text)
         self.assertNotIn("set up CI", text)
 
+    async def test_read_devlog_without_dates_returns_latest_entries(self):
+        async with Client(self.server) as client:
+            both = await client.call_tool("read_devlog", {"repo": REPO})
+            latest = await client.call_tool("read_devlog", {"repo": REPO, "limit": 1})
+            too_many = await client.call_tool("read_devlog", {"repo": REPO, "limit": 101})
+        self.assertIn("set up CI", both.content[0].text)
+        self.assertIn("added parser", both.content[0].text)
+        self.assertIn("added parser", latest.content[0].text)
+        self.assertNotIn("set up CI", latest.content[0].text)
+        self.assertTrue(too_many.is_error)
+
+    async def test_read_devlog_range_ignores_limit(self):
+        async with Client(self.server) as client:
+            r = await client.call_tool(
+                "read_devlog", {"repo": REPO, "since": "2026-11-01", "until": "2026-12-31", "limit": 1})
+        self.assertIn("set up CI", r.content[0].text)
+        self.assertIn("added parser", r.content[0].text)
+
 
 class ConfigTests(unittest.TestCase):
     def test_example_config_allows_only_two_repos(self):
