@@ -42,6 +42,10 @@ class HermesBackend(Protocol):
         """True if the repo has a devlog at all, even an empty one."""
         ...
 
+    def devlog_location(self, repo: str) -> str:
+        """Where this backend looks for the repo's devlog, for messages."""
+        ...
+
 
 class FakeHermesBackend:
     """In-memory stand-in. Each status poll moves a task one step forward:
@@ -75,6 +79,9 @@ class FakeHermesBackend:
 
     def devlog_exists(self, repo: str) -> bool:
         return repo in self._devlog
+
+    def devlog_location(self, repo: str) -> str:
+        return "the fake backend's in-memory devlog (no files are read; set backend = \"hermes-oneshot\")"
 
     def read_devlog(self, repo: str, since: date | None, until: date | None) -> list[tuple[date, str]]:
         entries = sorted(self._devlog.get(repo, []))

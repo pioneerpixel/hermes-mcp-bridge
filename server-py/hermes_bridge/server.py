@@ -8,6 +8,7 @@ Run:  python3 -m hermes_bridge.server
 # No `from __future__ import annotations` here: the tools' type hints use repo_help,
 # a local built from the allowlist, and the SDK can only read it if hints aren't strings.
 
+import logging
 import re
 from datetime import date
 from typing import Annotated, Literal
@@ -142,7 +143,8 @@ def build_server(config: Config, backend: HermesBackend | None = None) -> MCPSer
                 text="\n\n".join(f"## {d.isoformat()}\n{t}" for d, t in entries))
 
         if not backend.devlog_exists(repo):
-            return result("missing", f"{repo} has no devlog file yet. Retrying with other dates won't help.")
+            return result("missing", f"No devlog found for {repo} at {backend.devlog_location(repo)}. "
+                                     "Retrying with other dates won't help.")
         everything = backend.read_devlog(repo, None, None)  # oldest first
         if not everything:
             return result("empty", f"{repo}'s devlog has no dated entries yet. "
@@ -195,9 +197,23 @@ def make_http_server(server: MCPServer, config: Config) -> uvicorn.Server:
     )
 
 
+def check_devlogs(config: Config, backend: HermesBackend) -> list[str]:
+    """Startup warnings, so a devlog the server can't see shows up in its own log
+    instead of only as status "missing" in a client."""
+    if isinstance(backend, FakeHermesBackend):
+        return ['backend = "fake": read_devlog reads no files and reports every repo as missing. '
+                'Set backend = "hermes-oneshot" in config.toml to read DEVLOG files.'] if config.repos else []
+    return [f"read_devlog: no devlog for {repo} at {backend.devlog_location(repo)}"
+            for repo in sorted(config.repos) if not backend.devlog_exists(repo)]
+
+
 def main() -> None:
     config = load_config()
-    server = build_server(config, make_backend(config))
+    backend = make_backend(config)
+    logging.basicConfig(level=logging.INFO)
+    for warning in check_devlogs(config, backend):
+        logging.getLogger("hermes_bridge").warning(warning)
+    server = build_server(config, backend)
     make_http_server(server, config).run()
 
 

@@ -145,7 +145,10 @@ command = ["hermes", "chat", "--oneshot", "-Q", "--format", "stream-json", "--so
 Limits for now: if the server restarts while a run is going, that task reads
 as `failed` with a note (the outcome wasn't captured). `read_devlog` reads
 `DEVLOG.md` in the repo and splits it on dated headings like `## 2026-12-12`,
-an assumption to check against your real devlog.
+an assumption to check against your real devlog. Only the `hermes-oneshot`
+backend reads devlog files: with `backend = "fake"` (the default) every repo
+reads as `missing`. A `missing` result names the path that was checked, and the
+server logs a warning at startup for each repo whose devlog it can't find.
 
 **OAuth 2.1.** The server becomes an OAuth *resource server*: it checks access
 tokens, it does not issue them. In SDK 2.x that is `MCPServer(token_verifier=...,
