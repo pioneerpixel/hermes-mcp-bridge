@@ -2,11 +2,11 @@
 Hermes itself is never run."""
 
 import json
+import os
 import sys
 import tempfile
 import time
 import unittest
-import unittest.mock
 from datetime import date
 from pathlib import Path
 
@@ -55,7 +55,11 @@ class OneshotTests(unittest.IsolatedAsyncioTestCase):
             task_id = r.structured_content["task_id"]
             status = await self.poll_until_done(client, task_id)
         self.assertEqual(status["state"], "succeeded")
-        self.assertIn("cwd=" + str(self.repo), status["last_log_lines"])
+        # The stub ran in the repo, and the log hides that path from Claude.
+        self.assertIn("cwd=<repo>", status["last_log_lines"])
+        self.assertNotIn(str(self.tmp), json.dumps(status))
+        log = (self.tmp / "runs" / task_id / "run.log").read_text()
+        self.assertIn("cwd=" + str(self.repo), log)
         self.assertIn("prompt=add a README", status["last_log_lines"])
         self.assertIn("oops on stderr", status["last_log_lines"])
         meta = json.loads((self.tmp / "runs" / task_id / "meta.json").read_text())
@@ -75,51 +79,106 @@ class OneshotTests(unittest.IsolatedAsyncioTestCase):
         async with Client(server) as client:
             r = await client.call_tool("start_task", {"repo": "repo-b", "prompt": "hi"})
         self.assertTrue(r.is_error)
-        self.assertIn("does not exist", r.content[0].text)
+        self.assertIn("doesn't exist", r.content[0].text)
+        self.assertNotIn(str(self.tmp), r.content[0].text)
 
     def test_devlog_split_on_dated_headings(self):
         entries = self.backend.read_devlog("repo-a", date(2026, 12, 5), None)
         self.assertEqual(entries, [(date(2026, 12, 10), "added parser")])
 
-    def test_devlog_exists_checks_the_file(self):
-        self.assertTrue(self.backend.devlog_exists("repo-a"))
+    def test_devlog_problem_checks_the_file(self):
+        self.assertIsNone(self.backend.devlog_problem("repo-a"))
         (self.repo / "DEVLOG.md").unlink()
-        self.assertFalse(self.backend.devlog_exists("repo-a"))
+        self.assertIn("Looked for DEVLOG.md (any case) at the repo root",
+                      self.backend.devlog_problem("repo-a"))
+
+    def test_devlog_found_in_any_case(self):
+        (self.repo / "DEVLOG.md").rename(self.repo / "devlog.md")
+        self.assertIsNone(self.backend.devlog_problem("repo-a"))
+        self.assertEqual(len(self.backend.read_devlog("repo-a", None, None)), 2)
+
+    def test_exact_name_wins_over_other_cases(self):
+        (self.repo / "devlog.md").write_text("## 2026-01-01\nother file\n")
+        if len({p.name for p in self.repo.iterdir()}) < 2:
+            self.skipTest("file system ignores case")
+        self.assertEqual(len(self.backend.read_devlog("repo-a", None, None)), 2)
+
+    def test_several_case_matches_are_reported_not_guessed(self):
+        (self.repo / "DEVLOG.md").rename(self.repo / "devlog.md")
+        (self.repo / "Devlog.md").write_text("## 2026-01-01\nx\n")
+        if len({p.name for p in self.repo.iterdir()}) < 2:
+            self.skipTest("file system ignores case")
+        problem = self.backend.devlog_problem("repo-a")
+        self.assertIn("found several: Devlog.md, devlog.md", problem)
+        self.assertEqual(self.backend.read_devlog("repo-a", None, None), [])
+
+    def test_link_outside_the_repo_is_not_read(self):
+        outside = self.tmp / "secret.md"
+        outside.write_text("## 2026-01-01\nnot for Claude\n")
+        (self.repo / "DEVLOG.md").unlink()
+        (self.repo / "DEVLOG.md").symlink_to(outside)
+        self.assertIn("points outside the repo", self.backend.devlog_problem("repo-a"))
+        self.assertEqual(self.backend.read_devlog("repo-a", None, None), [])
+
+    def test_link_inside_the_repo_is_read(self):
+        (self.repo / "DEVLOG.md").rename(self.repo / "notes.md")
+        (self.repo / "DEVLOG.md").symlink_to(self.repo / "notes.md")
+        self.assertEqual(len(self.backend.read_devlog("repo-a", None, None)), 2)
+
+    @unittest.skipIf(hasattr(os, "geteuid") and os.geteuid() == 0, "root can read anything")
+    def test_unreadable_devlog_is_reported(self):
+        (self.repo / "DEVLOG.md").chmod(0)
+        self.addCleanup(lambda: (self.repo / "DEVLOG.md").chmod(0o644))
+        self.assertIn("can't read it", self.backend.devlog_problem("repo-a"))
+
+    def test_missing_repo_folder_is_reported(self):
+        backend = HermesOneshotBackend(repos={"repo-b": str(self.tmp / "nope")}, runs_dir=self.tmp / "r2")
+        self.assertIn("doesn't exist on the server", backend.devlog_problem("repo-b"))
+
+    def test_devlog_file_must_stay_inside_the_repo(self):
+        for bad in ("../DEVLOG.md", "/etc/passwd", ""):
+            with self.assertRaises(ValueError):
+                HermesOneshotBackend(repos={}, runs_dir=self.tmp / "r4", devlog_file=bad)
+
+    def test_startup_warns_when_fake_backend_is_used(self):
+        config = Config(repos={"repo-a": str(self.repo)})
+        self.assertIn("fake", check_devlogs(config, make_backend(config))[0])
+        self.assertEqual(check_devlogs(config, self.backend), [])
+
+    async def test_fake_backend_says_it_reads_no_files(self):
+        server = build_server(Config(repos={"repo-a": str(self.repo)}), make_backend(Config()))
+        async with Client(server) as client:
+            r = (await client.call_tool("read_devlog", {"repo": "repo-a"})).structured_content
+        self.assertEqual(r["status"], "missing")
+        self.assertIn("fake backend", r["message"])
+        self.assertNotIn(str(self.tmp), r["message"])
+
+    def test_tilde_in_repo_path_is_expanded(self):
+        old = os.environ.get("HOME")
+        os.environ["HOME"] = str(self.tmp)
+        self.addCleanup(lambda: os.environ.__setitem__("HOME", old) if old else os.environ.pop("HOME"))
+        os.environ["HERMES_BRIDGE_TEST_DIR"] = str(self.tmp)
+        self.addCleanup(lambda: os.environ.pop("HERMES_BRIDGE_TEST_DIR"))
+        for path in ("~/repo-a", "$HERMES_BRIDGE_TEST_DIR/repo-a"):
+            backend = HermesOneshotBackend(repos={"repo-a": path}, runs_dir=self.tmp / "r5")
+            self.assertIsNone(backend.devlog_problem("repo-a"), path)
+            self.assertEqual(len(backend.read_devlog("repo-a", None, None)), 2, path)
+
+    async def test_missing_devlog_result_names_no_paths_but_logs_them(self):
+        (self.repo / "DEVLOG.md").unlink()
+        with self.assertLogs("hermes_bridge", "WARNING") as logs:
+            async with Client(self.server) as client:
+                r = await client.call_tool("read_devlog", {"repo": "repo-a"})
+        result = r.structured_content
+        self.assertEqual(result["status"], "missing")
+        self.assertIn("Looked for DEVLOG.md (any case) at the repo root", result["message"])
+        self.assertNotIn(str(self.tmp), json.dumps(result))
+        self.assertTrue(any(str(self.repo) in line for line in logs.output))
 
     def test_make_backend_follows_config(self):
         self.assertEqual(type(make_backend(Config())).__name__, "FakeHermesBackend")
         cfg = Config(repos={}, backend="hermes-oneshot", hermes={"runs_dir": str(self.tmp / "r3")})
         self.assertIsInstance(make_backend(cfg), HermesOneshotBackend)
-
-    def test_repo_path_with_tilde_and_env_var_is_expanded(self):
-        home = self.tmp / "home"
-        (home / "code").mkdir(parents=True)
-        self.repo.rename(home / "code" / "repo-a")
-        with unittest.mock.patch.dict("os.environ", {"HOME": str(home), "CODE_DIR": str(home / "code")}):
-            for path in ("~/code/repo-a", "$CODE_DIR/repo-a"):
-                backend = HermesOneshotBackend(repos={"repo-a": path}, runs_dir=self.tmp / "r4")
-                self.assertTrue(backend.devlog_exists("repo-a"), path)
-                self.assertEqual(len(backend.read_devlog("repo-a", None, None)), 2, path)
-
-    def test_devlog_name_differing_only_in_case_is_found(self):
-        (self.repo / "DEVLOG.md").rename(self.repo / "devlog.md")
-        self.assertTrue(self.backend.devlog_exists("repo-a"))
-        self.assertEqual(self.backend.devlog_location("repo-a"), str(self.repo / "devlog.md"))
-        self.assertEqual(len(self.backend.read_devlog("repo-a", None, None)), 2)
-
-    async def test_missing_devlog_message_names_the_path_checked(self):
-        (self.repo / "DEVLOG.md").unlink()
-        async with Client(self.server) as client:
-            r = (await client.call_tool("read_devlog", {"repo": "repo-a"})).structured_content
-        self.assertEqual(r["status"], "missing")
-        self.assertIn(str(self.repo / "DEVLOG.md"), r["message"])
-
-    def test_startup_warns_when_fake_backend_or_devlog_missing(self):
-        config = Config(repos={"repo-a": str(self.repo)})
-        self.assertIn("fake", check_devlogs(config, make_backend(config))[0])
-        self.assertEqual(check_devlogs(config, self.backend), [])
-        (self.repo / "DEVLOG.md").unlink()
-        self.assertIn(str(self.repo / "DEVLOG.md"), check_devlogs(config, self.backend)[0])
 
 
 if __name__ == "__main__":

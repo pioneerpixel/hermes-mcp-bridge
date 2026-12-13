@@ -118,6 +118,20 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual((cfg.host, cfg.port), ("127.0.0.1", 8000))
         self.assertEqual(cfg.shutdown_timeout, 5)
 
+    def test_repo_paths_expand_tilde_and_vars(self):
+        import os
+        import tempfile
+        from hermes_bridge.config import load_config
+        os.environ["HERMES_BRIDGE_TEST_DIR"] = "/srv/code"
+        self.addCleanup(lambda: os.environ.pop("HERMES_BRIDGE_TEST_DIR"))
+        with tempfile.NamedTemporaryFile("w", suffix=".toml", delete=False) as f:
+            f.write('[repos]\nrepo-a = "~/repo-a"\nrepo-b = "$HERMES_BRIDGE_TEST_DIR/repo-b"\n')
+        self.addCleanup(lambda: Path(f.name).unlink())
+        cfg = load_config(f.name)
+        self.assertEqual(cfg.repos["repo-a"], os.path.expanduser("~/repo-a"))
+        self.assertFalse(cfg.repos["repo-a"].startswith("~"))
+        self.assertEqual(cfg.repos["repo-b"], "/srv/code/repo-b")
+
     def test_shutdown_timeout_must_be_positive(self):
         import tempfile
         from hermes_bridge.config import load_config

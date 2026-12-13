@@ -30,7 +30,7 @@ def start(test: unittest.TestCase, timeout: str):
         cwd=ROOT, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
     )
     test.addCleanup(proc.stderr.close)
-    test.addCleanup(lambda: proc.poll() is None and proc.kill())
+    test.addCleanup(lambda: proc.poll() is None and (proc.kill(), proc.wait()))
     deadline = time.monotonic() + 15
     while True:
         try:

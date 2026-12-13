@@ -10,6 +10,7 @@ Run:  python3 -m hermes_bridge.server
 
 import logging
 import re
+import sys
 from datetime import date
 from typing import Annotated, Literal
 
@@ -49,7 +50,7 @@ class TaskStatusResult(BaseModel):
 
 class DevlogResult(BaseModel):
     status: Literal["ok", "missing", "empty", "none_in_range"] = Field(
-        description="ok: entries returned. missing: the repo has no devlog file. empty: the file "
+        description="ok: entries returned. missing: no readable devlog file (message says why). empty: the file "
                     "has no dated entries. none_in_range: entries exist, but none in the dates asked.")
     message: str = Field(description="One line saying what happened and whether retrying can help.")
     entry_count: int = Field(description="How many entries are in text.")
@@ -142,8 +143,9 @@ def build_server(config: Config, backend: HermesBackend | None = None) -> MCPSer
                 last_date=everything[-1][0] if everything else None,
                 text="\n\n".join(f"## {d.isoformat()}\n{t}" for d, t in entries))
 
-        if not backend.devlog_exists(repo):
-            return result("missing", f"No devlog found for {repo} at {backend.devlog_location(repo)}. "
+        problem = backend.devlog_problem(repo)
+        if problem:
+            return result("missing", f"No devlog found for {repo}. {problem} "
                                      "Retrying with other dates won't help.")
         everything = backend.read_devlog(repo, None, None)  # oldest first
         if not everything:
@@ -158,7 +160,8 @@ def build_server(config: Config, backend: HermesBackend | None = None) -> MCPSer
                               f"{repo}'s devlog has entries from {everything[0][0]} to {everything[-1][0]}, "
                               "but none in the dates asked. Call with no dates for the latest entries.",
                               everything=everything)
-        return result("ok", f"{len(entries)} entries from {repo}'s devlog.", entries, everything)
+        noun = "entry" if len(entries) == 1 else "entries"
+        return result("ok", f"{len(entries)} {noun} from {repo}'s devlog.", entries, everything)
 
     return mcp
 
@@ -197,20 +200,32 @@ def make_http_server(server: MCPServer, config: Config) -> uvicorn.Server:
     )
 
 
+def setup_logging() -> None:
+    """Sends the bridge's own messages (which may name full paths) to stderr only.
+    Under systemd that is the journal. Tool results never carry them."""
+    logger = logging.getLogger("hermes_bridge")
+    if not logger.handlers:
+        handler = logging.StreamHandler(sys.stderr)
+        handler.setFormatter(logging.Formatter("%(levelname)s:     hermes_bridge: %(message)s"))
+        logger.addHandler(handler)
+        logger.setLevel(logging.INFO)
+        logger.propagate = False
+
+
 def check_devlogs(config: Config, backend: HermesBackend) -> list[str]:
-    """Startup warnings, so a devlog the server can't see shows up in its own log
-    instead of only as status "missing" in a client."""
-    if isinstance(backend, FakeHermesBackend):
-        return ['backend = "fake": read_devlog reads no files and reports every repo as missing. '
-                'Set backend = "hermes-oneshot" in config.toml to read DEVLOG files.'] if config.repos else []
-    return [f"read_devlog: no devlog for {repo} at {backend.devlog_location(repo)}"
-            for repo in sorted(config.repos) if not backend.devlog_exists(repo)]
+    """Startup warnings, so a devlog the server can't see shows in its own log, not
+    only as status "missing" in a client. The one-shot backend logs each repo's
+    devlog (found or not, with the full path) itself when it starts."""
+    if isinstance(backend, FakeHermesBackend) and config.repos:
+        return ['backend = "fake": read_devlog reads no files and reports every repo as '
+                'missing. Set backend = "hermes-oneshot" in config.toml to read devlogs.']
+    return []
 
 
 def main() -> None:
+    setup_logging()
     config = load_config()
     backend = make_backend(config)
-    logging.basicConfig(level=logging.INFO)
     for warning in check_devlogs(config, backend):
         logging.getLogger("hermes_bridge").warning(warning)
     server = build_server(config, backend)

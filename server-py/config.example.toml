@@ -3,12 +3,13 @@
 # Which backend runs tasks: "fake" (in memory, for trying things out) or
 # "hermes-oneshot" (runs `hermes chat` once per task as a subprocess).
 # The fake backend reads no files, so read_devlog reports every repo as "missing".
-# Use "hermes-oneshot" to read the real DEVLOG.md in each repo.
+# Use "hermes-oneshot" to read the real devlog in each repo.
 backend = "fake"
 
 # Repos Claude is allowed to hand to Hermes: name = path on the Hermes machine.
-# Use absolute paths; ~ and $VARS are expanded. Relative paths resolve against where you start the server.
 # Anything not listed here is refused. Start small to keep the blast radius small.
+# Full paths are safest. ~ and $VARS are expanded as the user the server runs as,
+# so under systemd ~ means the service user's home, not yours.
 [repos]
 repo-a = "<PATH_TO_REPO_A>"
 repo-b = "<PATH_TO_REPO_B>"
@@ -21,7 +22,9 @@ runs_dir = "runs"
 # Flags changed around Hermes v0.21: check `hermes chat --help` and adjust.
 command = ["hermes", "chat", "--oneshot", "-Q", "--query-file", "{prompt_file}"]
 # Devlog file inside each repo, split on dated headings like "## 2026-12-12".
-# A name differing only in case (devlog.md) is found too.
+# The exact name is tried first, then the same name in any case (devlog.md).
+# If several case variants exist, the server says so instead of guessing.
+# A path inside the repo works too (docs/DEVLOG.md); nothing outside it is read.
 devlog_file = "DEVLOG.md"
 
 # Where the server listens. Keep 127.0.0.1 until auth is in place.

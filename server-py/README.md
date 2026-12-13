@@ -67,7 +67,7 @@ TimeoutStopSec=15
 |---|---|---|
 | `start_task` | `repo` (`repo-a` or `repo-b` by default), `prompt` (1 to 8000 chars) | `{task_id}` straight away |
 | `task_status` | `task_id` (32 hex chars) | `{task_id, state, last_log_lines}`; state is `queued`, `running`, `succeeded` or `failed` |
-| `read_devlog` | `repo`, optional `since` / `until` (YYYY-MM-DD, inclusive), optional `limit` (1 to 100, default 20) | `{status, message, entry_count, first_date, last_date, text}`. No dates: the latest `limit` entries. With dates: every entry in the range (`limit` ignored). `status` is `ok`, `missing` (no devlog file), `empty` (no dated entries) or `none_in_range` (entries exist, see `first_date`/`last_date`) |
+| `read_devlog` | `repo`, optional `since` / `until` (YYYY-MM-DD, inclusive), optional `limit` (1 to 100, default 20) | `{status, message, entry_count, first_date, last_date, text}`. No dates: the latest `limit` entries. With dates: every entry in the range (`limit` ignored). `status` is `ok`, `missing` (no readable devlog file; `message` says why), `empty` (no dated entries) or `none_in_range` (entries exist, see `first_date`/`last_date`) |
 
 Long jobs use start-then-poll: Claude calls `start_task`, then `task_status`
 until it reads `succeeded` or `failed`. The fake backend moves a task one step
@@ -129,7 +129,10 @@ The `hermes-oneshot` backend, for each task:
 3. sends stdout and stderr to `run.log`, and keeps pid, state and exit code in
    `meta.json`
 4. on each `task_status`, checks the process: exit code `0` is `succeeded`,
-   anything else `failed`; the last lines of `run.log` come back as the log
+   anything else `failed`; the last lines of `run.log` come back as the log,
+   with the repo path, the runs folder and the home folder swapped for
+   `<repo>`, `<runs>` and `~` (best effort: other paths Hermes prints pass
+   through)
 
 The default command is
 `["hermes", "chat", "--oneshot", "-Q", "--query-file", "{prompt_file}"]`, with
@@ -142,13 +145,26 @@ config line:
 command = ["hermes", "chat", "--oneshot", "-Q", "--format", "stream-json", "--source", "claude-bridge", "--in", "{repo_path}", "--query-file", "{prompt_file}"]
 ```
 
+**Finding the devlog.** Only the `hermes-oneshot` backend reads devlog files:
+with `backend = "fake"` (the default) every repo reads as `missing`, and the
+server logs a warning saying so at startup. Repo paths in `[repos]` may use `~` or `$VARS`; both
+are expanded as the user the server runs as (under systemd, the service user).
+The backend tries `devlog_file` exactly, then the same name in any case, so
+`devlog.md` is found too. If several case variants exist it reports them
+rather than guessing, and it won't follow a link that points outside the repo.
+
+When the devlog can't be found, Claude gets a reason that names only things
+inside the repo, for example "Looked for DEVLOG.md (any case) at the repo root
+and found nothing", or that the repo folder doesn't exist or can't be read.
+The full path it checked goes only to the server's stderr (the journal under
+systemd), prefixed `hermes_bridge:`, along with the devlog path found for each
+repo at startup. Those log lines name real paths, so don't paste them anywhere
+public.
+
 Limits for now: if the server restarts while a run is going, that task reads
 as `failed` with a note (the outcome wasn't captured). `read_devlog` reads
 `DEVLOG.md` in the repo and splits it on dated headings like `## 2026-12-12`,
-an assumption to check against your real devlog. Only the `hermes-oneshot`
-backend reads devlog files: with `backend = "fake"` (the default) every repo
-reads as `missing`. A `missing` result names the path that was checked, and the
-server logs a warning at startup for each repo whose devlog it can't find.
+an assumption to check against your real devlog.
 
 **OAuth 2.1.** The server becomes an OAuth *resource server*: it checks access
 tokens, it does not issue them. In SDK 2.x that is `MCPServer(token_verifier=...,

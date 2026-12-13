@@ -38,12 +38,10 @@ class HermesBackend(Protocol):
         """Return (day, entry) pairs for the repo, oldest first."""
         ...
 
-    def devlog_exists(self, repo: str) -> bool:
-        """True if the repo has a devlog at all, even an empty one."""
-        ...
-
-    def devlog_location(self, repo: str) -> str:
-        """Where this backend looks for the repo's devlog, for messages."""
+    def devlog_problem(self, repo: str) -> str | None:
+        """None if the repo has a devlog (even an empty one). Otherwise one sentence
+        saying why not, safe to show Claude: repo-relative names only, never an
+        absolute path, user name or home folder."""
         ...
 
 
@@ -77,11 +75,11 @@ class FakeHermesBackend:
                 task.log.append("done, devlog updated (fake)")
         return task
 
-    def devlog_exists(self, repo: str) -> bool:
-        return repo in self._devlog
-
-    def devlog_location(self, repo: str) -> str:
-        return "the fake backend's in-memory devlog (no files are read; set backend = \"hermes-oneshot\")"
+    def devlog_problem(self, repo: str) -> str | None:
+        if repo in self._devlog:
+            return None
+        return ('The server is using the fake backend, which reads no files. Set '
+                'backend = "hermes-oneshot" in its config to read the real devlog.')
 
     def read_devlog(self, repo: str, since: date | None, until: date | None) -> list[tuple[date, str]]:
         entries = sorted(self._devlog.get(repo, []))
