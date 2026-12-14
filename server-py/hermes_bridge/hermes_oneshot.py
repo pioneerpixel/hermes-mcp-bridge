@@ -42,7 +42,9 @@ class HermesOneshotBackend:
         if not devlog_file or rel.is_absolute() or ".." in rel.parts:
             raise ValueError("devlog_file must be a path inside the repo, like DEVLOG.md")
         self._repos = {name: Path(expand_path(path)) for name, path in repos.items()}
-        self._runs = Path(expand_path(str(runs_dir)))
+        # Absolute, because Hermes runs with the repo as its working folder: a relative
+        # {prompt_file} would point inside the repo and Hermes couldn't open it.
+        self._runs = Path(expand_path(str(runs_dir))).resolve()
         self._runs.mkdir(parents=True, exist_ok=True)
         self._command = list(command or DEFAULT_COMMAND)
         self._devlog_file = rel
