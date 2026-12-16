@@ -265,7 +265,8 @@ def build_server(config: Config, backend: HermesBackend | None = None) -> MCPSer
     @mcp.tool(
         title="Cancel a Hermes task",
         description=(
-            "Stop a running task and everything it started. Files Hermes already changed stay "
+            "Ask a running task to stop. Hermes gets an interrupt and stops its own tools; if "
+            "it doesn't exit in time, the process is killed. Files Hermes already changed stay "
             "changed. Cancelling a finished task does nothing."
         ),
         annotations=ToolAnnotations(read_only_hint=False, destructive_hint=False, idempotent_hint=True,

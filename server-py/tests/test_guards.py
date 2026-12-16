@@ -54,6 +54,16 @@ class GuardTests(unittest.TestCase):
             HermesOneshotBackend({}, Path(tempfile.mkdtemp()), BASE + ["--max-turns", "3"],
                                  settings=RunSettings(max_turns=5))
 
+    def test_default_command_names_the_folder(self):
+        from hermes_bridge.hermes_oneshot import DEFAULT_COMMAND
+        self.assertEqual(DEFAULT_COMMAND[DEFAULT_COMMAND.index("--in") + 1], "{repo_path}")
+        self.assertEqual(guards.problems(DEFAULT_COMMAND, {}), [])
+
+    def test_command_without_repo_path_is_warned_about(self):
+        with self.assertLogs("hermes_bridge", "WARNING") as logs:
+            HermesOneshotBackend({}, Path(tempfile.mkdtemp()), BASE)
+        self.assertIn("{repo_path}", "".join(logs.output))
+
     def test_child_never_gets_the_yolo_variable(self):
         os.environ["HERMES_YOLO_MODE"] = "0"
         self.addCleanup(lambda: os.environ.pop("HERMES_YOLO_MODE"))

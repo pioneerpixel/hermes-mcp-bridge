@@ -40,7 +40,10 @@ from .config import RunSettings, expand_path
 # tool results, which Claude sees.
 logger = logging.getLogger("hermes_bridge")
 
-DEFAULT_COMMAND = ["hermes", "chat", "--oneshot", "-Q", "--query-file", "{prompt_file}"]
+# --in names the folder to Hermes itself. Hermes may run the turn in its gateway, where
+# the working folder of the process the bridge starts may not carry over.
+DEFAULT_COMMAND = ["hermes", "chat", "--oneshot", "-Q", "--in", "{repo_path}",
+                   "--query-file", "{prompt_file}"]
 LOG_TAIL_BYTES = 16_000
 DEVLOG_HEADING = re.compile(r"^#+\s*(\d{4}-\d{2}-\d{2})\b.*$", re.MULTILINE)
 PREVIEW_CHARS = 100
@@ -108,6 +111,9 @@ class HermesOneshotBackend:
             raise ValueError("devlog_file must be a path inside the repo, like DEVLOG.md")
         self._settings = settings or RunSettings()
         self._command = list(command or DEFAULT_COMMAND)
+        if not any("{repo_path}" in arg for arg in self._command):
+            logger.warning('command has no {repo_path}: add "--in", "{repo_path}" so Hermes '
+                           "works in the target folder even when its gateway runs the turn")
         guards.enforce(self._command, dict(os.environ), self._settings.profiles)
         if self._settings.max_turns and any(a.split("=")[0] == "--max-turns" for a in self._command):
             raise ValueError("set max_turns in [hermes] or --max-turns in command, not both")

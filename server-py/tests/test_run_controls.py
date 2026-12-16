@@ -274,6 +274,13 @@ class TargetTests(Base):
                          ("research", "7"))
         self.assertEqual(self.argv(default)[-1], "coder")
 
+    async def test_in_gets_the_target_folder(self):
+        _, server = self.make(COMMAND + ["--in", "{repo_path}"])
+        task_id = await self.start(server, "x", repo="kb")
+        await self.finish(server, task_id)
+        argv = self.argv(task_id)
+        self.assertEqual(Path(argv[argv.index("--in") + 1]), self.kb)
+
     async def test_unknown_profile_is_refused(self):
         for profiles in ((), ("coder",)):
             _, server = self.make(profiles=profiles)

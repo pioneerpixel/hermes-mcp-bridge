@@ -59,12 +59,16 @@ scheduler and, when enabled, the API server) and that work is started from the c
 
 ### Option A (built): one-shot child process
 
-The bridge runs, per task, in the allowlisted repo or workspace folder:
+The bridge runs, per task, from the allowlisted repo or workspace folder:
 
 ```
-hermes chat --oneshot -Q --source claude-bridge --query-file <runs>/<task_id>/prompt.txt \
-  --format stream-json [--max-turns N] [-p <profile>]
+hermes chat --oneshot -Q --source claude-bridge --in <TARGET_PATH> \
+  --query-file <runs>/<task_id>/prompt.txt --format stream-json [--max-turns N] [-p <profile>]
 ```
+
+`--in` matters: in recent versions every `hermes chat` turn runs inside the gateway, so the
+folder has to be named to Hermes rather than only set as the working folder of the process the
+bridge starts.
 
 stdout goes to `events.jsonl`, stderr to `stderr.log`, and state and exit code to `meta.json`.
 
@@ -74,8 +78,10 @@ stdout goes to `events.jsonl`, stderr to `stderr.log`, and state and exit code t
 - Limits, cancel and results: `../server-py/README.md`.
 - One-shot runs follow `approvals.single_query_mode`, which defaults to `deny`, so a dangerous
   command is blocked instead of hanging.
-- Cons: the bridge owns the process, so a bridge restart ends running tasks. It also runs a fresh
-  Hermes process per task (startup cost, no warm gateway session).
+- Cons: a bridge restart ends running tasks, and each task starts a fresh `hermes` process.
+- Stopping: the bridge sends SIGINT, which Hermes treats as an interrupt and passes on so its own
+  tool commands are killed. Those run in their own process groups, so the bridge's later SIGTERM
+  and SIGKILL reach only the `hermes` process, not them, and not a turn running in the gateway.
 
 ### Option B (later): gateway API server
 
@@ -130,18 +136,33 @@ The bridge only reads these files, from fixed paths, never a path the caller pas
 Decided 2026-12-12: one-shot (Option A) now, API server (Option B) as a later upgrade; the
 allowlist starts with only two repos, `repo-a` and `repo-b`, to keep the blast radius small.
 
-1. `<BRIDGE_DIR>`: the folder the bridge (and the setup prompt) may write in.
-2. Absolute paths for the two allowed repos: `<REPO_A_PATH>` and `<REPO_B_PATH>`.
-3. `<REPO_DEVLOG_RELPATH>`, `<GLOBAL_DEVLOG_PATH>`, `<DIGEST_PATH>` and the entry format (or let
-   Hermes report them via the setup prompt).
-4. `--max-turns` value and the daily task cap.
-5. Whether runs use your default profile or a dedicated one (`-p claude-bridge`) with its own
-   toolsets and approval settings. A dedicated profile isolates the bridge but is one more thing to keep in sync.
+Built 2026-12-16, with defaults you can change in `config.toml`:
+
+| Setting | Default | Key |
+|---|---|---|
+| Max turns per run | Hermes' own | `max_turns` |
+| Time limit per run | 60 minutes | `task_timeout_minutes` |
+| Tasks at once | 1 | `max_concurrent_tasks` |
+| Tasks per day | 20 | `daily_task_cap` |
+| Profiles | none: the `profile` argument is refused | `profiles`, `default_profile` |
+| Non-repo targets | none | `[workspaces]` |
+| Bearer token | off | `[auth]` |
+
+Still yours to fill in or decide:
+
+1. The paths for the two allowed repos (`[repos]` in `config.toml`), and any workspaces.
+2. `<REPO_DEVLOG_RELPATH>`, `<GLOBAL_DEVLOG_PATH>`, `<DIGEST_PATH>` and the entry format (or let
+   Hermes report them via the setup prompt). The bridge reads `devlog_file` in each repo.
+3. Whether to allow a dedicated profile (for example `claude-bridge`) with its own toolsets and
+   approval settings. It isolates the bridge but is one more config to keep in sync, and every
+   allowed profile needs `approvals.single_query_mode: deny`.
+4. Whether to turn on the bearer token.
 
 ## 6. Confirmed and not confirmed
 
 Checked on 2026-12-16 against the `--help` text and source of a v0.22.5 install on a development
-machine, not the machine running your bridge, and without running a task:
+machine, without running a task. Your Pi runs v1.0.0 (2026.9.24), and its `chat --help` lists
+`--in DIR`; the rest is assumed to match:
 
 - `chat` has `--query-file`, `--oneshot`, `-Q`, `--format {text,stream-json}`, `--max-turns`,
   `--source`, `--in`; `-p` is read from anywhere on the command line.
@@ -154,7 +175,9 @@ machine, not the machine running your bridge, and without running a task:
 
 Still not confirmed:
 
-- Your Hermes version, and that it behaves like the above.
+- That v1.0.0 behaves like the above, apart from `--in`.
+- Whether the gateway runs the turn, and if so that it works in the `--in` folder and stops the
+  turn when the `hermes` process is interrupted.
 - A real run end to end: output, cancel and timeout.
 - How a command blocked by `single_query_mode: deny` shows up in the events.
 - Where your devlog skill writes and in what format.

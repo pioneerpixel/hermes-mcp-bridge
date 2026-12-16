@@ -56,13 +56,15 @@ Claude Code or MCP Inspector, can keep the server from ever exiting. The server
 runs the app under uvicorn itself (`make_http_server` in `server.py`) because
 `MCPServer.run()` has no shutdown option.
 
-Under systemd, also set a stop timeout a little above `shutdown_timeout`, as a
-backstop in case something else hangs:
+Stopping the server can take up to `shutdown_timeout` + 10 seconds: open
+connections first, then SIGTERM to running tasks and up to 5 seconds before
+SIGKILL, then up to 5 more. Under systemd, set the stop timeout above that, so
+the tasks are recorded as cancelled before systemd steps in:
 
 ```
 [Service]
 KillSignal=SIGTERM
-TimeoutStopSec=15
+TimeoutStopSec=20
 ```
 
 ## The tools
@@ -101,11 +103,16 @@ start_task -- refused (not allowlisted, too many running, daily cap) -> tool err
 `queued` only appears with the fake backend, which moves a task one step per
 `task_status` call. A prompt containing `FAIL` ends in `failed` there.
 
-Stopping a run signals Hermes' whole process group: SIGINT first, so Hermes
-still writes its result record, then SIGTERM after `cancel_grace_seconds`, then
-SIGKILL. Files Hermes already changed stay changed. If the bridge is killed
-hard, a Hermes process can outlive it; under systemd the default
-`KillMode=control-group` stops it too.
+Stopping a run sends SIGINT to the `hermes` process group. Hermes treats it as
+an interrupt: it stops its tools, kills the commands they started, and writes
+its result record (exit code 130). If it hasn't exited after
+`cancel_grace_seconds` (default 10; Hermes needs about 1.5), SIGTERM follows,
+then SIGKILL. Hermes runs tool commands in their own process groups, so only its
+own interrupt reaches them: the later signals don't. If Hermes runs the turn in
+its gateway, the gateway's own handling decides when the turn stops. The bridge
+marks the task `cancelled` when the `hermes` process exits. Files Hermes already
+changed stay changed. Under systemd the default `KillMode=control-group` stops
+anything left in the bridge's own unit when it stops.
 
 ### What `task_result` returns
 
@@ -279,8 +286,11 @@ output if your Hermes lists it.
 1. `cd <REPO_DIR> && git pull` (before the PR is merged:
    `git fetch && git checkout feature/results-and-run-controls`).
 2. `vim server-py/config.toml`. All new keys are optional: `[workspaces]`,
-   `profiles`, the limits and `[auth]`. See `config.example.toml`. Check that
-   `command` doesn't use `hermes -z`, or the server won't start.
+   `profiles`, the limits and `[auth]`. See `config.example.toml`. In
+   `command`, add `"--in", "{repo_path}"` (the server warns without it), and
+   check it doesn't use `hermes -z`, or the server won't start.
+   If the unit sets `TimeoutStopSec` below 20, raise it
+   (`sudo systemctl edit <UNIT>`, then `sudo systemctl daemon-reload`).
 3. If you want the token, make it as shown under "Bearer token", and add the
    header to Claude Desktop before restarting.
 4. `sudo systemctl restart <UNIT>` (a user unit: `systemctl --user restart <UNIT>`).
