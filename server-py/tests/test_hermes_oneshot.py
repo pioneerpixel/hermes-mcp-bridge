@@ -67,6 +67,28 @@ class OneshotTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsInstance(meta["pid"], int)
         self.assertEqual((self.tmp / "runs" / task_id / "prompt.txt").read_text(), "add a README")
 
+    async def test_relative_runs_dir_still_reaches_hermes(self):
+        # "runs" (the example config's value) is relative to where the server starts,
+        # but Hermes starts in the repo, so the prompt path it gets must be absolute.
+        stub = self.tmp / "fake_hermes.py"
+        server_dir = self.tmp / "server"
+        server_dir.mkdir()
+        old_cwd = os.getcwd()
+        os.chdir(server_dir)
+        try:
+            backend = HermesOneshotBackend(repos={"repo-a": str(self.repo)}, runs_dir="runs",
+                                           command=[sys.executable, str(stub), "{prompt_file}"])
+        finally:
+            os.chdir(old_cwd)
+        server = build_server(Config(repos={"repo-a": str(self.repo)}), backend)
+        async with Client(server) as client:
+            r = await client.call_tool("start_task", {"repo": "repo-a", "prompt": "add a README"})
+            task_id = r.structured_content["task_id"]
+            status = await self.poll_until_done(client, task_id)
+        self.assertEqual(status["state"], "succeeded")
+        self.assertIn("prompt=add a README", status["last_log_lines"])
+        self.assertTrue((server_dir / "runs" / task_id / "prompt.txt").exists())
+
     async def test_non_zero_exit_is_failed(self):
         async with Client(self.server) as client:
             r = await client.call_tool("start_task", {"repo": "repo-a", "prompt": "FAIL now"})
