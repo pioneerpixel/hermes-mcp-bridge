@@ -26,11 +26,13 @@ repo-b = "<PATH_TO_REPO_B>"
 runs_dir = "runs"
 # The command, as an argument list (no shell). Placeholders: {prompt_file}, {repo_path}, {task_id}.
 # Flags changed around Hermes v0.21: check `hermes chat --help` and adjust.
+# --source tool: the gateway only accepts its own sources (acp, cli, gui, oneshot, tui,
+# tool), and `tool` is the one meant for integrations. Any other tag fails every task.
 # Keep --in {repo_path}: Hermes may run the turn in its gateway, so the folder must be
 # named to Hermes, not only set as the working folder. The server warns without it.
 # The server adds --format, --max-turns and -p itself, from the settings below.
 # It refuses to start with --yolo, --accept-hooks, `hermes -z`, or approvals turned off.
-command = ["hermes", "chat", "--oneshot", "-Q", "--source", "claude-bridge", "--in", "{repo_path}", "--query-file", "{prompt_file}"]
+command = ["hermes", "chat", "--oneshot", "-Q", "--source", "tool", "--in", "{repo_path}", "--query-file", "{prompt_file}"]
 
 # "auto" asks `hermes chat --help` at startup and uses stream-json if it's listed,
 # else plain output. "stream-json" or "plain" force one.

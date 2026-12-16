@@ -288,7 +288,9 @@ output if your Hermes lists it.
 2. `vim server-py/config.toml`. All new keys are optional: `[workspaces]`,
    `profiles`, the limits and `[auth]`. See `config.example.toml`. In
    `command`, add `"--in", "{repo_path}"` (the server warns without it), and
-   check it doesn't use `hermes -z`, or the server won't start.
+   check it doesn't use `hermes -z`, or the server won't start. If it has
+   `--source claude-bridge`, change it to `--source tool`: the gateway rejects
+   other tags and every task fails (the server warns at startup).
    If the unit sets `TimeoutStopSec` below 20, raise it
    (`sudo systemctl edit <UNIT>`, then `sudo systemctl daemon-reload`).
 3. If you want the token, make it as shown under "Bearer token", and add the

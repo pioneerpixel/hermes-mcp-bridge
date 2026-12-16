@@ -33,7 +33,7 @@ From the CLI reference:
 | `-Q`, `--quiet` | "Programmatic mode": no banner, spinner or tool previews. |
 | `--format stream-json` | One JSON object per stdout line: `system`, `text`, `tool_use`, `tool_result`, `result`. Needs `-q` or `--query-file`. The `result` record is the completion signal. |
 | `--in <dir>` | `cd` into `<dir>` first. |
-| `--source <tag>` | Tags the session (one-shot default is `oneshot`). |
+| `--source <tag>` | Tags the session (one-shot default is `oneshot`). The gateway only accepts `acp`, `cli`, `gui`, `oneshot`, `tui` and `tool`; any other tag fails. The bridge uses `tool`, the one meant for integrations. |
 | `-r <id>`, `-c` | Resume a session by id/title, or the latest. |
 | `-p <profile>` | Use a named profile for this run. |
 | `-t <csv>`, `-s <skill>` | Toolsets / preloaded skills for this run. |
@@ -62,7 +62,7 @@ scheduler and, when enabled, the API server) and that work is started from the c
 The bridge runs, per task, from the allowlisted repo or workspace folder:
 
 ```
-hermes chat --oneshot -Q --source claude-bridge --in <TARGET_PATH> \
+hermes chat --oneshot -Q --source tool --in <TARGET_PATH> \
   --query-file <runs>/<task_id>/prompt.txt --format stream-json [--max-turns N] [-p <profile>]
 ```
 
@@ -166,6 +166,10 @@ machine, without running a task. Your Pi runs v1.0.0 (2026.9.24), and its `chat 
 
 - `chat` has `--query-file`, `--oneshot`, `-Q`, `--format {text,stream-json}`, `--max-turns`,
   `--source`, `--in`; `-p` is read from anywhere on the command line.
+- On the Pi (v1.0.0), the gateway rejects any `--source` outside its own list (`acp`, `cli`,
+  `gui`, `oneshot`, `tui`, `tool`) with "Gateway does not support source". `--source tool`
+  works and keeps the sessions out of human session pickers. Bridge sessions can't be told apart
+  from other `tool` sessions by source; use the session ids in `task_result`.
 - The event names and fields listed in section 2. The session id is on `system` and `result`, and
   as a `session_id:` line on stderr.
 - SIGINT and SIGTERM both interrupt the run, which ends with a `result` and exit code 130.

@@ -94,13 +94,13 @@ missing (say exactly what you changed):
 
 ```
 cd <BRIDGE_DIR>
-hermes chat --oneshot -Q --source claude-bridge-test --in <BRIDGE_DIR>/scratch \
+hermes chat --oneshot -Q --source tool --in <BRIDGE_DIR>/scratch \
   --query-file <BRIDGE_DIR>/scratch/prompt-N.txt --format stream-json --max-turns <MAX_TURNS> \
   > <BRIDGE_DIR>/scratch/events-N.jsonl 2> <BRIDGE_DIR>/scratch/stderr-N.log
 echo "exit=$?"
 ```
 
-Note that the shell starts in `<BRIDGE_DIR>`, not in `scratch/`, so step 5 shows whether `--in`
+Use `--source tool`: the gateway rejects tags outside its own list. Note that the shell starts in `<BRIDGE_DIR>`, not in `scratch/`, so step 5 shows whether `--in`
 alone decides your working folder.
 
 5. **Result and working folder.** Prompt: "Create a file named bridge-check.txt in the current
@@ -110,7 +110,7 @@ alone decides your working folder.
    - each distinct event `type` and, per type, its field names (names only, no values)
    - which events carry `session_id`, and whether stderr has a `session_id:` line
    - the `result` event's field names and its `text`
-   - whether the session shows in `hermes sessions list --source claude-bridge-test --limit 1`
+   - whether the session shows in `hermes sessions list --source tool --limit 1`
 
 6. **Interrupt.** Prompt: "Run the shell command `sleep 120` in the terminal, then reply DONE."
    Run it in the background, wait until `events-6.jsonl` contains a `tool_use` event (check every
@@ -135,7 +135,7 @@ alone decides your working folder.
    - `Version`: version string and date checked.
    - `Bridge command`: the exact argument list for the bridge's `config.toml`, in TOML, verified
      in step 5, in this form, with no `--format`, `--max-turns` or `-p` (the bridge adds those):
-     `command = ["hermes", "chat", "--oneshot", "-Q", "--source", "claude-bridge", "--in", "{repo_path}", "--query-file", "{prompt_file}"]`
+     `command = ["hermes", "chat", "--oneshot", "-Q", "--source", "tool", "--in", "{repo_path}", "--query-file", "{prompt_file}"]`
    - `Output`: event types and their field names, session id locations, exit codes seen.
    - `Working folder`: the step 5 finding.
    - `Interrupt`: the step 6 findings, including any leftover process.

@@ -59,6 +59,20 @@ class GuardTests(unittest.TestCase):
         self.assertEqual(DEFAULT_COMMAND[DEFAULT_COMMAND.index("--in") + 1], "{repo_path}")
         self.assertEqual(guards.problems(DEFAULT_COMMAND, {}), [])
 
+    def test_unknown_source_is_warned_about(self):
+        for command, warned in ((BASE + ["--source", "claude-bridge"], True),
+                                (BASE + ["--source=claude-bridge"], True),
+                                (BASE + ["--source", "tool"], False)):
+            with self.assertLogs("hermes_bridge", "WARNING") as logs:
+                HermesOneshotBackend({}, Path(tempfile.mkdtemp()), command)
+            self.assertEqual("use --source tool" in "".join(logs.output), warned, command)
+
+    def test_example_config_uses_an_accepted_source(self):
+        from hermes_bridge.config import load_config
+        from hermes_bridge.hermes_oneshot import GATEWAY_SOURCES
+        command = load_config(Path(__file__).resolve().parent.parent / "config.example.toml").hermes["command"]
+        self.assertIn(command[command.index("--source") + 1], GATEWAY_SOURCES)
+
     def test_command_without_repo_path_is_warned_about(self):
         with self.assertLogs("hermes_bridge", "WARNING") as logs:
             HermesOneshotBackend({}, Path(tempfile.mkdtemp()), BASE)
