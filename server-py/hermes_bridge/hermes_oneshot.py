@@ -50,6 +50,8 @@ PREVIEW_CHARS = 100
 DETECT_TIMEOUT = 60  # Hermes can take several seconds just to print help
 TERM_WAIT = 5  # after SIGTERM, before SIGKILL
 RESTART_NOTE = "server restarted before the run finished"
+# The --source values the Hermes gateway accepts (v1.0.0); any other fails at startup.
+GATEWAY_SOURCES = ("acp", "cli", "gui", "oneshot", "tool", "tui")
 
 
 def child_env() -> dict[str, str]:
@@ -111,6 +113,11 @@ class HermesOneshotBackend:
             raise ValueError("devlog_file must be a path inside the repo, like DEVLOG.md")
         self._settings = settings or RunSettings()
         self._command = list(command or DEFAULT_COMMAND)
+        source = self._option("--source")
+        if source is not None and source not in GATEWAY_SOURCES:
+            logger.warning("--source %s: the Hermes gateway accepts only %s and rejects other "
+                           "tags, so every task would fail; use --source tool",
+                           source, ", ".join(GATEWAY_SOURCES))
         if not any("{repo_path}" in arg for arg in self._command):
             logger.warning('command has no {repo_path}: add "--in", "{repo_path}" so Hermes '
                            "works in the target folder even when its gateway runs the turn")
@@ -139,6 +146,15 @@ class HermesOneshotBackend:
                 logger.warning("workspace %s: folder not found: %s", name, path)
 
     # --- startup -----------------------------------------------------------
+
+    def _option(self, name: str) -> str | None:
+        """The value given for a flag in the command, as `--flag value` or `--flag=value`."""
+        for i, arg in enumerate(self._command):
+            if arg == name and i + 1 < len(self._command):
+                return self._command[i + 1]
+            if arg.startswith(name + "="):
+                return arg.partition("=")[2]
+        return None
 
     @property
     def output_format(self) -> str:
