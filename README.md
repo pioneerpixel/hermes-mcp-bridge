@@ -4,17 +4,20 @@ A small MCP server that lets Claude drive a self-hosted Hermes Agent. It only ev
 way: Claude starts and checks Hermes tasks. Hermes never drives Claude, and no Claude login is
 ever given to Hermes.
 
-Status: early prototype. The server runs against a fake backend or a one-shot Hermes runner,
-and nothing here has been run against a real Hermes install yet.
+Status: early prototype. The server runs against a fake backend or a one-shot Hermes runner.
+No full task has been run against a real Hermes install yet.
 
 ## How it fits together
 
 - Claude Desktop reaches the bridge over a private network (for example Tailscale) through
   `mcp-remote`. Nothing is exposed to the public internet for now.
 - The bridge (Python, MCP SDK 2.x, Streamable HTTP) runs on the same machine as Hermes.
-  It offers a few tools: start a task, check a task's status, and read a repo's devlog.
-- Only repos listed in `config.toml` can be handed to Hermes (an allowlist, to keep the blast
-  radius small).
+  Its tools start a task, check it, get its result, list recent tasks, cancel one, and read a
+  repo's devlog.
+- Only repos and workspaces listed in `config.toml` can be handed to Hermes (an allowlist, to
+  keep the blast radius small). Runs are limited in number and time, and the server refuses a
+  command that turns Hermes' approvals off.
+- An optional bearer token protects the port. It's off by default.
 - Authelia templates are kept for a later public connector with OAuth 2.1 and RFC 8707.
 
 ## Layout
