@@ -1,5 +1,6 @@
 """Calls the tools through the real MCP client, connected in-process (no network)."""
 
+import json
 import unittest
 from pathlib import Path
 from datetime import date
@@ -19,11 +20,28 @@ class ToolTests(unittest.IsolatedAsyncioTestCase):
         config = Config(repos={REPO: "/tmp/repo-a"})
         self.server = build_server(config, FakeHermesBackend(devlog=DEVLOG))
 
-    async def test_lists_three_tools_with_schemas(self):
+    async def test_lists_tools_with_schemas(self):
         async with Client(self.server) as client:
             tools = {t.name: t for t in (await client.list_tools()).tools}
-        self.assertEqual(set(tools), {"start_task", "task_status", "read_devlog"})
+        self.assertEqual(set(tools), {"start_task", "task_status", "read_devlog",
+                                      "task_result", "list_tasks", "cancel_task"})
         self.assertEqual(tools["start_task"].input_schema["required"], ["repo", "prompt"])
+        self.assertTrue(all(t.output_schema for t in tools.values()))
+        self.assertTrue(tools["task_result"].annotations.read_only_hint)
+
+    async def test_fake_backend_cancel_result_and_list(self):
+        async with Client(self.server) as client:
+            started = await client.call_tool("start_task", {"repo": REPO, "prompt": "x"})
+            tid = started.structured_content["task_id"]
+            cancelled = await client.call_tool("cancel_task", {"task_id": tid})
+            result = await client.call_tool("task_result", {"task_id": tid})
+            listed = await client.call_tool("list_tasks", {})
+            unknown = await client.call_tool("cancel_task", {"task_id": "0" * 32})
+        self.assertEqual(cancelled.structured_content["state"], "cancelled")
+        self.assertEqual(result.structured_content["reason"], "cancelled")
+        self.assertEqual(json.loads(result.content[0].text), result.structured_content)
+        self.assertEqual(listed.structured_content["tasks"][0]["task_id"], tid)
+        self.assertTrue(unknown.is_error)
 
     async def test_start_then_poll_to_success(self):
         async with Client(self.server) as client:
@@ -110,6 +128,40 @@ class ToolTests(unittest.IsolatedAsyncioTestCase):
 
 
 class ConfigTests(unittest.TestCase):
+    def load(self, text):
+        import tempfile
+        from hermes_bridge.config import load_config
+        with tempfile.NamedTemporaryFile("w", suffix=".toml", delete=False) as f:
+            f.write(text)
+        self.addCleanup(lambda: Path(f.name).unlink())
+        return load_config(f.name)
+
+    def test_old_config_gets_safe_defaults(self):
+        cfg = self.load('[repos]\nrepo-a = "/srv/a"\n[hermes]\nruns_dir = "runs"\n')
+        self.assertEqual((cfg.run.max_concurrent_tasks, cfg.run.daily_task_cap,
+                          cfg.run.task_timeout_minutes, cfg.run.output_format), (1, 20, 60, "auto"))
+        self.assertFalse(cfg.auth.enabled)
+        self.assertEqual(cfg.workspaces, {})
+
+    def test_new_keys_load(self):
+        cfg = self.load('[workspaces]\nkb = "/srv/kb"\n[hermes]\nprofiles = ["research"]\n'
+                        'max_turns = 30\n[auth]\nbearer_token_env = "X"\n')
+        self.assertEqual((cfg.run.profiles, cfg.run.max_turns), (("research",), 30))
+        self.assertTrue(cfg.auth.enabled)
+        self.assertEqual(cfg.allowed_targets, {"kb"})
+
+    def test_bad_values_are_refused(self):
+        for text in ('[repos]\na = "/x"\n[workspaces]\na = "/y"\n',
+                     '[workspaces]\n"-x" = "/y"\n',
+                     '[hermes]\nprofiles = ["--yolo"]\n',
+                     '[hermes]\ndefault_profile = "x"\n',
+                     '[hermes]\nmax_concurrent_tasks = 0\n',
+                     '[hermes]\ndaily_task_cap = true\n',
+                     '[hermes]\noutput_format = "json"\n',
+                     '[auth]\nbearer_token = "oops"\n'):
+            with self.assertRaises(ValueError, msg=text):
+                self.load(text)
+
     def test_example_config_allows_only_two_repos(self):
         from pathlib import Path
         from hermes_bridge.config import load_config

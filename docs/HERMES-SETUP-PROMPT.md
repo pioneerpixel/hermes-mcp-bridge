@@ -82,7 +82,8 @@ repo-b = <REPO_B_PATH>
    ```
 
    If a flag is missing, adapt to the closest documented equivalent on this version (for example
-   `-q "..."` in place of `--query-file -`, or `hermes -z`), say exactly what you used, and skip
+   `-q "..."` in place of `--query-file -`; never `hermes -z`, which turns approvals off), say
+   exactly what you used, and skip
    stream-json parts that don't apply. Then record: the exit code; each distinct event `type`
    seen; which field in which event holds the session id; what the final `result` event looks
    like (field names only, plus the text); and whether the session shows up in

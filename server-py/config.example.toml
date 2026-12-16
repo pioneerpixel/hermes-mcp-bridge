@@ -14,23 +14,60 @@ backend = "fake"
 repo-a = "<PATH_TO_REPO_A>"
 repo-b = "<PATH_TO_REPO_B>"
 
+# Optional: allowed folders that aren't repos, for example a knowledge base.
+# start_task targets them by name, the same way as a repo. No devlog is needed.
+# Names must be different from the repo names.
+# [workspaces]
+# kb = "<PATH_TO_KB_FOLDER>"
+
 [hermes]
 # Only used by the hermes-oneshot backend.
-# Folder for per-task runs (prompt.txt, run.log, meta.json). Relative to where you start the server.
+# Folder for per-task runs (prompt, output, meta.json). Relative to where you start the server.
 runs_dir = "runs"
 # The command, as an argument list (no shell). Placeholders: {prompt_file}, {repo_path}, {task_id}.
 # Flags changed around Hermes v0.21: check `hermes chat --help` and adjust.
-command = ["hermes", "chat", "--oneshot", "-Q", "--query-file", "{prompt_file}"]
+# Keep --in {repo_path}: Hermes may run the turn in its gateway, so the folder must be
+# named to Hermes, not only set as the working folder. The server warns without it.
+# The server adds --format, --max-turns and -p itself, from the settings below.
+# It refuses to start with --yolo, --accept-hooks, `hermes -z`, or approvals turned off.
+command = ["hermes", "chat", "--oneshot", "-Q", "--source", "claude-bridge", "--in", "{repo_path}", "--query-file", "{prompt_file}"]
+
+# "auto" asks `hermes chat --help` at startup and uses stream-json if it's listed,
+# else plain output. "stream-json" or "plain" force one.
+# output_format = "auto"
+
+# Limits.
+# max_turns = 90                # --max-turns; unset leaves Hermes' own default
+# task_timeout_minutes = 60     # wall-clock; the run is stopped and marked failed
+# max_concurrent_tasks = 1      # start_task is refused above this, not queued
+# daily_task_cap = 20           # per calendar day on the server
+# cancel_grace_seconds = 10     # after SIGINT, before SIGTERM
+
+# Hermes profiles start_task may pick (passed as -p). Empty: the argument is refused.
+# A profile's own config still decides its approval settings, so check each one.
+# profiles = ["research"]
+# default_profile = ""          # used when start_task names none
+
+# What task_result returns.
+# result_max_chars = 20000      # longer answers are cut in the middle
+# tool_input_preview_chars = 0  # above 0: show a scrubbed preview of tool arguments
+
 # Devlog file inside each repo, split on dated headings like "## 2026-12-12".
 # The exact name is tried first, then the same name in any case (devlog.md).
 # If several case variants exist, the server says so instead of guessing.
 # A path inside the repo works too (docs/DEVLOG.md); nothing outside it is read.
 devlog_file = "DEVLOG.md"
 
-# Where the server listens. Keep 127.0.0.1 until auth is in place.
+# Where the server listens. Keep it on 127.0.0.1 or a private network.
 [server]
 host = "127.0.0.1"
 port = 8000
 # On Ctrl+C or SIGTERM, wait this many seconds for open connections, then drop
 # them and exit. Open MCP streams would otherwise keep the server from stopping.
 shutdown_timeout = 5
+
+# Optional shared bearer token. Off unless one of these is set. Use one, not both.
+# The token itself never goes in this file, and the token file must be outside the repo.
+# [auth]
+# bearer_token_env = "HERMES_BRIDGE_TOKEN"
+# bearer_token_file = "<PATH_OUTSIDE_THE_REPO>"

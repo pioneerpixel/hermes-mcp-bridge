@@ -4,26 +4,29 @@ A small MCP server that lets Claude drive your own Hermes Agent. One way only:
 Claude calls this server, the server talks to Hermes. Hermes never calls Claude,
 and no Claude login ever goes into Hermes.
 
-**Status:** runnable. Streamable HTTP transport, three tools, two backends
-picked in config (an in-memory fake, and a real one that runs Hermes in
-one-shot mode), a repo allowlist, input checks, 12 tests.
-**Not yet:** auth (OAuth 2.1), and the one-shot command still needs checking
-against your Hermes version. Keep it on `127.0.0.1` until auth is in.
+**Status:** runnable. Streamable HTTP transport, six tools and one prompt, two
+backends picked in config (an in-memory fake, and a real one that runs Hermes in
+one-shot mode), allowlisted repos, workspaces and profiles, run limits, and an
+optional bearer token.
+**Not yet:** OAuth 2.1, and a full task run against a real Hermes. Keep it on
+`127.0.0.1` or a private network.
 
 ## Layout
 
 ```
 server-py/
   hermes_bridge/
-    server.py    # the MCP server and its three tools
+    server.py          # the MCP server: tools, prompt, HTTP startup
     backend.py         # HermesBackend interface + FakeHermesBackend (in memory)
-    hermes_oneshot.py  # HermesOneshotBackend: runs `hermes chat` once per task
-    config.py          # reads config.toml (backend, allowlist, host, port, shutdown)
-  tests/test_tools.py           # the tools, through the MCP client, on the fake
-  tests/test_hermes_oneshot.py  # the real backend, with a stub script as Hermes
-  tests/test_shutdown.py        # SIGTERM exits within the time limit
+    hermes_oneshot.py  # runs `hermes chat` once per task; limits, cancel, results
+    stream_json.py     # reads Hermes' stream-json output
+    guards.py          # refuses commands that turn approvals off
+    auth.py            # optional bearer token
+    handoff.py         # the template for writing a task prompt
+    config.py          # reads config.toml
+  tests/               # tests/fake_hermes.py stands in for Hermes
   config.example.toml
-  requirements.txt  # mcp>=2.3,<3 and uvicorn (tested on 2.3.0, Python 3.13)
+  requirements.txt     # mcp>=2.3,<3 and uvicorn
 ```
 
 ## Run it
@@ -45,39 +48,146 @@ python3 -m unittest discover -v
 
 ### Stopping it
 
-Ctrl+C or SIGTERM stops new connections, waits up to `shutdown_timeout`
+Stopping the server also stops any running task (`cancelled`, reason
+`server_shutdown`). Ctrl+C or SIGTERM stops new connections, waits up to `shutdown_timeout`
 seconds (default 5, in `[server]` of `config.toml`) for open ones, then drops
 them and exits. Without a limit, a client that keeps a stream open, such as
 Claude Code or MCP Inspector, can keep the server from ever exiting. The server
 runs the app under uvicorn itself (`make_http_server` in `server.py`) because
 `MCPServer.run()` has no shutdown option.
 
-Under systemd, also set a stop timeout a little above `shutdown_timeout`, as a
-backstop in case something else hangs:
+Stopping the server can take up to `shutdown_timeout` + 10 seconds: open
+connections first, then SIGTERM to running tasks and up to 5 seconds before
+SIGKILL, then up to 5 more. Under systemd, set the stop timeout above that, so
+the tasks are recorded as cancelled before systemd steps in:
 
 ```
 [Service]
 KillSignal=SIGTERM
-TimeoutStopSec=15
+TimeoutStopSec=20
 ```
 
 ## The tools
 
 | Tool | Input | Output |
 |---|---|---|
-| `start_task` | `repo` (`repo-a` or `repo-b` by default), `prompt` (1 to 8000 chars) | `{task_id}` straight away |
-| `task_status` | `task_id` (32 hex chars) | `{task_id, state, last_log_lines}`; state is `queued`, `running`, `succeeded` or `failed` |
-| `read_devlog` | `repo`, optional `since` / `until` (YYYY-MM-DD, inclusive), optional `limit` (1 to 100, default 20) | `{status, message, entry_count, first_date, last_date, text}`. No dates: the latest `limit` entries. With dates: every entry in the range (`limit` ignored). `status` is `ok`, `missing` (no readable devlog file; `message` says why), `empty` (no dated entries) or `none_in_range` (entries exist, see `first_date`/`last_date`) |
+| `start_task` | `repo` (a repo or workspace name), `prompt` (1 to 8000 chars), optional `profile` | `{task_id}` straight away |
+| `task_status` | `task_id` | `{task_id, state, last_log_lines, reason}` |
+| `task_result` | `task_id` | the result contract below |
+| `list_tasks` | optional `limit` (1 to 50, default 10), `state` | `{tasks: [...], limits: {running, max_concurrent, started_today, daily_cap}}`, newest first |
+| `cancel_task` | `task_id` | `{task_id, state, message}`; a finished task is left alone |
+| `read_devlog` | `repo`, optional `since` / `until` (YYYY-MM-DD, inclusive), optional `limit` (1 to 100, default 20) | `{status, message, entry_count, first_date, last_date, text}`. `status` is `ok`, `missing`, `empty` or `none_in_range`. Repos only, not workspaces |
 
-Long jobs use start-then-poll: Claude calls `start_task`, then `task_status`
-until it reads `succeeded` or `failed`. The fake backend moves a task one step
-per poll (queued, running, succeeded), and a prompt containing `FAIL` ends in
-`failed`, so you can see both paths.
+The MCP prompt `hermes_handoff` (`goal`, `acceptance_criteria`, `target`,
+optional `output_path`, `kind` = `code` or `research`) fills in a task prompt:
+pick it from the client's prompt menu. A short form of the same rules is in the
+server instructions, which Claude reads.
 
-Bad input comes back as a tool error (`isError: true`) with a plain message
-Claude can read and correct: a repo off the allowlist, an empty prompt, a
-malformed or unknown task id, `since` after `until`. The `repo` field's description lists
-the allowed repo names, so Claude doesn't have to guess them.
+Bad input and refusals come back as tool errors (`isError: true`) with a plain
+message Claude can act on. Every tool declares an `outputSchema`, returns
+`structuredContent`, and repeats the JSON as text.
+
+### Task states
+
+```
+start_task -- refused (not allowlisted, too many running, daily cap) -> tool error, no task
+    |
+  running -- exit 0 ----------------------> succeeded
+          -- exit not 0 ------------------> failed
+          -- time limit ------------------> failed     (reason: timed_out)
+          -- cancel_task -----------------> cancelled  (reason: cancelled)
+          -- server stopped --------------> cancelled  (reason: server_shutdown)
+          -- server killed, found later --> failed     (reason: server_restarted)
+```
+
+`queued` only appears with the fake backend, which moves a task one step per
+`task_status` call. A prompt containing `FAIL` ends in `failed` there.
+
+Stopping a run sends SIGINT to the `hermes` process group. Hermes treats it as
+an interrupt: it stops its tools, kills the commands they started, and writes
+its result record (exit code 130). If it hasn't exited after
+`cancel_grace_seconds` (default 10; Hermes needs about 1.5), SIGTERM follows,
+then SIGKILL. Hermes runs tool commands in their own process groups, so only its
+own interrupt reaches them: the later signals don't. If Hermes runs the turn in
+its gateway, the gateway's own handling decides when the turn stops. The bridge
+marks the task `cancelled` when the `hermes` process exits. Files Hermes already
+changed stay changed. Under systemd the default `KillMode=control-group` stops
+anything left in the bridge's own unit when it stops.
+
+### What `task_result` returns
+
+| Field | Meaning |
+|---|---|
+| `state`, `finished`, `reason`, `exit_code` | how the run ended; `finished: false` means the rest is partial |
+| `output_format` | `stream-json` or `plain` |
+| `session_id` | Hermes' session id, or null |
+| `result_text` | the final answer. Without a result record: the streamed text. In plain mode: the end of the output |
+| `result_truncated`, `result_chars` | whether it was cut to `result_max_chars`, and the length before |
+| `error` | Hermes' error, or the end of stderr for a failed run |
+| `tool_uses` | `{total, errors, by_name, recent}`; `recent` is the last 20 calls with `name`, `ok`, `duration_ms` |
+| `tokens`, `duration_ms` | from the result record |
+| `notes` | plain sentences about anything missing, skipped or cut |
+
+Tool arguments and outputs aren't returned by default, because commands can hold
+secrets. Known local paths are swapped for `<repo>`, `<workspace>`, `<runs>` and
+`~` (best effort: other paths Hermes prints pass through). Result text is data
+from Hermes, not instructions.
+
+## Guards
+
+The server refuses to start, and logs `refusing to start: ...`, if `command`
+contains `--yolo`, `--accept-hooks` (or a shortened form), another
+approve-everything flag, approvals set to `off` or `approve`, or the global
+`hermes -z` / `hermes --oneshot PROMPT` form, which turns approvals off by
+itself. It also refuses if `HERMES_YOLO_MODE` or `HERMES_ACCEPT_HOOKS` is set in
+its environment, and never passes them on.
+
+This checks the command and environment only. It can't see inside a wrapper
+script or Hermes' `config.yaml`, so keep `approvals.mode` on and
+`approvals.single_query_mode: deny` there, in every profile you allow.
+
+## Bearer token (off by default)
+
+Without `[auth]`, anyone who can reach the port can start tasks. To require a
+token, make one outside the repo:
+
+```
+sudo install -d -m 700 -o <SERVICE_USER> /etc/hermes-bridge
+python3 -c 'import secrets; print(secrets.token_urlsafe(32))' | sudo -u <SERVICE_USER> tee /etc/hermes-bridge/token >/dev/null
+sudo chmod 600 /etc/hermes-bridge/token
+```
+
+and point config at it:
+
+```toml
+[auth]
+bearer_token_file = "/etc/hermes-bridge/token"
+```
+
+The server won't start if auth is configured but the token is missing or empty.
+In Claude Desktop, send it with mcp-remote's `--header`. Keeping the value in
+`env` with no spaces in the argument avoids a known Windows quoting problem:
+
+```json
+{
+  "mcpServers": {
+    "hermes": {
+      "command": "npx",
+      "args": ["mcp-remote", "http://<TAILNET_HOST>:8000/mcp", "--allow-http",
+               "--header", "Authorization:${AUTH_HEADER}"],
+      "env": { "AUTH_HEADER": "Bearer <TOKEN>" }
+    }
+  }
+}
+```
+
+`--allow-http` is needed for a plain-http address, and is only for a private
+network such as a tailnet. See `npx mcp-remote --help` for `--header-file`
+(keeps the token out of the process list) and `--no-oauth` (stops a wrong token
+from opening a browser sign-in).
+
+This is a shared secret checked at the HTTP layer, not MCP's OAuth
+authorization.
 
 ## Poke it by hand
 
@@ -115,8 +225,7 @@ asyncio.run(main())
 ## Where the next pieces plug in
 
 **Backends (dependency injection).** `build_server(config, backend)` takes any
-object with the three methods in `hermes_bridge/backend.py` (`start_task`,
-`get_task`, `read_devlog`). `make_backend(config)` in `server.py` is the one
+object with the methods in `hermes_bridge/backend.py` (`HermesBackend`). `make_backend(config)` in `server.py` is the one
 place that picks it, from `backend = "fake"` or `"hermes-oneshot"` in
 config.toml. Tests build their own backend and pass it in, so they never touch
 Hermes.
@@ -124,26 +233,17 @@ Hermes.
 The `hermes-oneshot` backend, for each task:
 
 1. makes `runs/<task_id>/` and writes the prompt to `prompt.txt`
-2. starts the command from `[hermes] command` as a subprocess, with an argument
-   list (no shell), in the repo's allowlisted path
-3. sends stdout and stderr to `run.log`, and keeps pid, state and exit code in
-   `meta.json`
-4. on each `task_status`, checks the process: exit code `0` is `succeeded`,
-   anything else `failed`; the last lines of `run.log` come back as the log,
-   with the repo path, the runs folder and the home folder swapped for
-   `<repo>`, `<runs>` and `~` (best effort: other paths Hermes prints pass
-   through)
+2. starts `[hermes] command` as a subprocess, with an argument list (no shell),
+   in the target's allowlisted path, adding `--format stream-json`,
+   `--max-turns` and `-p` as configured
+3. in stream-json mode sends stdout to `events.jsonl` and stderr to
+   `stderr.log`; in plain mode sends both to `run.log`
+4. watches the process from its own thread, so the outcome and the time limit
+   are recorded in `meta.json` whether or not anyone is polling
 
-The default command is
-`["hermes", "chat", "--oneshot", "-Q", "--query-file", "{prompt_file}"]`, with
-placeholders `{prompt_file}`, `{repo_path}` and `{task_id}`. Hermes' flags
-changed around v0.21, so run `hermes chat --help` and adjust it in config. The
-fuller form from `../docs/HERMES-SIDE.md`, once your version supports it, as a
-config line:
-
-```
-command = ["hermes", "chat", "--oneshot", "-Q", "--format", "stream-json", "--source", "claude-bridge", "--in", "{repo_path}", "--query-file", "{prompt_file}"]
-```
+With `output_format = "auto"` it runs `hermes chat --help` once at startup and
+logs `output: stream-json (detected)` or `output: plain (...)`. If your command
+already has `--format`, that wins. Run folders are never deleted by the server.
 
 **Finding the devlog.** Only the `hermes-oneshot` backend reads devlog files:
 with `backend = "fake"` (the default) every repo reads as `missing`, and the
@@ -161,8 +261,7 @@ systemd), prefixed `hermes_bridge:`, along with the devlog path found for each
 repo at startup. Those log lines name real paths, so don't paste them anywhere
 public.
 
-Limits for now: if the server restarts while a run is going, that task reads
-as `failed` with a note (the outcome wasn't captured). `read_devlog` reads
+`read_devlog` reads
 `DEVLOG.md` in the repo and splits it on dated headings like `## 2026-12-12`,
 an assumption to check against your real devlog.
 
@@ -177,3 +276,29 @@ Claude which authorization server to use, and answers unauthenticated calls with
 
 **Going public.** Only after auth works: put it behind TLS (Let's Encrypt),
 set `host` to what the reverse proxy needs, and add the connector in Claude.
+
+## Pi upgrade steps
+
+Old config files keep working. What changes without editing anything: at most
+one task at a time, a 60 minute time limit, 20 tasks a day, and stream-json
+output if your Hermes lists it.
+
+1. `cd <REPO_DIR> && git pull` (before the PR is merged:
+   `git fetch && git checkout feature/results-and-run-controls`).
+2. `vim server-py/config.toml`. All new keys are optional: `[workspaces]`,
+   `profiles`, the limits and `[auth]`. See `config.example.toml`. In
+   `command`, add `"--in", "{repo_path}"` (the server warns without it), and
+   check it doesn't use `hermes -z`, or the server won't start.
+   If the unit sets `TimeoutStopSec` below 20, raise it
+   (`sudo systemctl edit <UNIT>`, then `sudo systemctl daemon-reload`).
+3. If you want the token, make it as shown under "Bearer token", and add the
+   header to Claude Desktop before restarting.
+4. `sudo systemctl restart <UNIT>` (a user unit: `systemctl --user restart <UNIT>`).
+   No new Python packages are needed beyond `requirements.txt`.
+5. `journalctl -u <UNIT> -n 50` (user unit: `journalctl --user -u <UNIT> -n 50`).
+   Look for:
+   - `output: stream-json (detected)`
+   - `auth: on` or `off`, the limits, and your repo and workspace names
+   - no `refusing to start` or `not starting` lines
+6. From Claude, start a small task and read it with `task_result`. Check that
+   `session_id`, `result_text` and `tool_uses` are filled in.
