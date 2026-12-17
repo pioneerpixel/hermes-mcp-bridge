@@ -229,13 +229,16 @@ doesn't start.
 
 | `event` | What it records |
 |---|---|
-| `server_start`, `server_stop` | version, git commit if readable, backend, output format, targets, limits, whether auth is on |
+| `server_start` | version, git commit if readable, pid, backend, targets, limits, whether auth is on. Written before startup sweeps runs, so any `run_swept` lines follow it |
+| `server_ready` | the Hermes output format detected, host and port |
+| `server_not_started` | why startup failed after the log was opened (bad config, a guard hit, auth without a token) |
+| `server_stop` | the server stopped |
 | `tool_call` | `tool`, the full `arguments`, `caller`, `status` (`ok` or `error`), `error`, `task_id`, `duration_ms` |
 | `run_started` | `task_id`, target, kind, profile, the `argv` Hermes was started with, pid |
 | `run_stop_requested` | `task_id`, `by`: `cancel`, `timeout` or `shutdown` |
 | `run_finished` | `task_id`, state, reason (including `detached`), exit code, duration |
 | `run_swept` | a run found still "running" at startup, marked `server_restarted` |
-| `auth_rejected` | client address. Never the header or the token. |
+| `auth_rejected` | client address, and `left_out_since_last`: the first rejection from an address is written, then at most one line per address every 10 seconds, counting the rejections in between. Never the header or the token. |
 
 `caller` is what the server can tell about the client: `client_host` (the network
 address), `user_agent`, `client` (name and version from the MCP handshake) and

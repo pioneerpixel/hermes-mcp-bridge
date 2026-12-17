@@ -487,23 +487,27 @@ def check_devlogs(config: Config, backend: HermesBackend) -> list[str]:
 def main() -> None:
     setup_logging()
     log = logging.getLogger("hermes_bridge")
+    audit = audit_log.NullAudit()
     try:
         config = load_config()
         audit = audit_log.open_audit(config.audit.file)
+        r = config.run
+        # Logged before the backend exists, so the runs it sweeps at startup come after it.
+        audit.event("server_start", version="0.1.0", commit=audit_log.git_commit(), pid=os.getpid(),
+                    backend=config.backend, auth=config.auth.enabled,
+                    repos=sorted(config.repos), workspaces=sorted(config.workspaces),
+                    limits={"max_concurrent": r.max_concurrent_tasks, "daily_cap": r.daily_task_cap,
+                            "task_timeout_minutes": r.task_timeout_minutes})
         backend = make_backend(config, audit)
         output_format = getattr(backend, "output_format", None)  # detect now, so the log shows it
         for warning in check_devlogs(config, backend):
             log.warning(warning)
         http = make_http_server(build_server(config, backend, audit), config, audit)
     except ValueError as exc:  # bad config, a guard hit, or auth without a token
+        audit.event("server_not_started", error=str(exc))
         log.error("not starting: %s", exc)
         sys.exit(2)
-    r = config.run
-    audit.event("server_start", version="0.1.0", commit=audit_log.git_commit(), pid=os.getpid(),
-                backend=config.backend, output_format=output_format, auth=config.auth.enabled,
-                repos=sorted(config.repos), workspaces=sorted(config.workspaces),
-                limits={"max_concurrent": r.max_concurrent_tasks, "daily_cap": r.daily_task_cap,
-                        "task_timeout_minutes": r.task_timeout_minutes})
+    audit.event("server_ready", output_format=output_format, host=config.host, port=config.port)
     log.info("audit: %s; auth: %s; limits: %d at once, %d a day, %g min each; repos: %s; workspaces: %s",
              "on" if config.audit.enabled else "off", "on" if config.auth.enabled else "off", r.max_concurrent_tasks, r.daily_task_cap,
              r.task_timeout_minutes, ", ".join(sorted(config.repos)) or "none",

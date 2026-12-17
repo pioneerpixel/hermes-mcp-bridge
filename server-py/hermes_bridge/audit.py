@@ -52,8 +52,11 @@ class AuditLog:
             self._file = open(self.path, "ab")
         except OSError as exc:
             raise ValueError(f"[audit] can't open the file for appending: {exc.strerror}") from exc
+        # _resume() already refused a last line that isn't a whole record, so this only adds a
+        # missing newline after a complete one (say, after a hand edit), so the next record
+        # starts on its own line.
         if self._file.tell() and not self._ends_with_newline():
-            self._file.write(b"\n")  # a crash left half a line; keep it, `verify` flags it
+            self._file.write(b"\n")
             self._file.flush()
 
     def _resume(self) -> tuple[int, str]:

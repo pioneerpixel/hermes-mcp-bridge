@@ -10,10 +10,11 @@ import tempfile
 import unittest
 from dataclasses import replace
 from pathlib import Path
+from unittest import mock
 
 from mcp import Client
 
-from hermes_bridge import audit
+from hermes_bridge import audit, auth
 from hermes_bridge.audit import AuditLog, NullAudit, verify
 from hermes_bridge.auth import BearerAuth
 from hermes_bridge.config import Config, RunSettings, load_config
@@ -299,6 +300,44 @@ class AuthRejectionTests(unittest.TestCase):
         self.assertNotIn("very-secret-guess", text)
         record = json.loads(text)
         self.assertEqual((record["event"], record["client_host"]), ("auth_rejected", "192.0.2.1"))
+        self.assertEqual(record["left_out_since_last"], 0)
+
+    def test_repeated_rejections_are_counted_not_each_written(self):
+        path = Path(tempfile.mkdtemp()) / "audit.jsonl"
+        log = AuditLog(path)
+
+        async def inner(scope, receive, send):
+            pass
+
+        async def send(message):
+            pass
+
+        gate = BearerAuth(inner, "t" * 40, log)
+        clock = [1000.0]
+
+        def reject(host):
+            scope = {"type": "http", "client": (host, 1), "headers": []}
+            with mock.patch("hermes_bridge.auth.time.monotonic", return_value=clock[0]):
+                asyncio.run(gate(scope, None, send))
+
+        for _ in range(5):
+            reject("192.0.2.1")      # first one written, four left out
+        reject("192.0.2.2")          # another address gets its own line
+        clock[0] += auth.AUDIT_REJECT_EVERY_SECONDS
+        reject("192.0.2.1")          # next window: written with the count
+        records = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual([(r["client_host"], r["left_out_since_last"]) for r in records],
+                         [("192.0.2.1", 0), ("192.0.2.2", 0), ("192.0.2.1", 4)])
+        self.assertTrue(verify(path)[0])
+
+
+class MissingNewlineTests(unittest.TestCase):
+    def test_complete_last_line_without_newline_is_continued(self):
+        path = Path(tempfile.mkdtemp()) / "audit.jsonl"
+        AuditLog(path).event("one")
+        path.write_bytes(path.read_bytes().rstrip(b"\n"))  # say, after a hand edit
+        AuditLog(path).event("two")
+        self.assertEqual(verify(path), (True, "ok: 2 records, chain intact, last seq 2"))
 
 
 if __name__ == "__main__":
