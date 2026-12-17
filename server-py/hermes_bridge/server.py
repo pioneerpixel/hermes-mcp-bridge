@@ -145,20 +145,20 @@ class DevlogResult(BaseModel):
 
 def caller_info(ctx: Context, config: Config) -> dict:
     """Who is calling, as far as the server can tell. Client-supplied values (client name,
-    User-Agent) are recorded as claims, not identity."""
+    User-Agent) are recorded as claims, not identity. Each field is read on its own, so one
+    missing piece (stdio and stateless HTTP have no session id) loses only that field."""
     info: dict = {"auth": "bearer" if config.auth.enabled else "none"}
+    request = getattr(getattr(ctx, "request_context", None), "request", None)
+    client = getattr(request, "client", None)
+    headers = getattr(request, "headers", None)
+    info["client_host"] = getattr(client, "host", None)
+    info["user_agent"] = headers.get("user-agent") if headers else None
+    info["mcp_session_id"] = headers.get("mcp-session-id") if headers else None
     try:
-        rc = ctx.request_context
-        request = rc.request
-        client = getattr(request, "client", None)
-        info["client_host"] = getattr(client, "host", None)
-        headers = getattr(request, "headers", None)
-        info["user_agent"] = headers.get("user-agent") if headers else None
-        info["mcp_session_id"] = rc.session_id
         params = ctx.session.client_params
         if params is not None and params.client_info is not None:
             info["client"] = f"{params.client_info.name} {params.client_info.version}"
-    except Exception:  # noqa: BLE001 - never let the audit break a tool call
+    except Exception:  # noqa: BLE001 - the audit must never break a tool call
         pass
     return info
 
