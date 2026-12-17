@@ -238,8 +238,9 @@ doesn't start.
 | `auth_rejected` | client address. Never the header or the token. |
 
 `caller` is what the server can tell about the client: `client_host` (the network
-address), `mcp_session_id`, `user_agent` and `client` (name and version from the
-MCP handshake) are claims by the client, not proof of who it is. `auth` is `bearer`
+address), `user_agent`, `client` (name and version from the MCP handshake) and
+`mcp_session_id` (null when the transport has no sessions). Apart from the address,
+these are claims by the client, not proof of who it is. `auth` is `bearer`
 when a token is required and `none` when not. Prompts are recorded in full, so the
 file can hold anything you put in a prompt.
 
