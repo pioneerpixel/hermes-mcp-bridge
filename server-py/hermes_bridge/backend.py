@@ -27,7 +27,7 @@ class TaskInfo:
     prompt: str
     state: TaskState = "queued"
     log: list[str] = field(default_factory=list)
-    reason: str | None = None  # cancelled, timed_out, server_restarted, server_shutdown
+    reason: str | None = None  # cancelled, timed_out, server_restarted, server_shutdown, detached
     kind: str = "repo"  # "repo" or "workspace"
     profile: str | None = None
     started_at: float | None = None

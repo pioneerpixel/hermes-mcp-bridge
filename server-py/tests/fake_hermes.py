@@ -9,6 +9,7 @@ describes. Words in the prompt pick the behaviour:
     BIG       a 60,000 character answer
     BADJSON   a junk line among the events
     SECRET    a tool call whose input names the working folder
+    DETACH    like SLEEP, but SIGINT detaches the way the Hermes gateway client does
 
 Set FAKE_HERMES_OLD=1 to act like a version without --format stream-json.
 """
@@ -52,7 +53,11 @@ def main(argv):
         return 1 if "FAIL" in prompt else 0
 
     def interrupted(*_):
-        result(130, "stopped early")
+        if "DETACH" in prompt:
+            print("Detached; accepted work continues at the gateway.", file=sys.stderr, flush=True)
+            result(130, "", interrupted=True)
+        else:
+            result(130, "stopped early")
         sys.exit(130)
 
     signal.signal(signal.SIGINT, signal.SIG_IGN if "HANG" in prompt else interrupted)
@@ -68,7 +73,7 @@ def main(argv):
                                   "import signal,time;signal.signal(signal.SIGINT,signal.SIG_IGN);"
                                   "time.sleep(60)"])
         print(f"child_pid={child.pid}", file=sys.stderr, flush=True)
-    if any(word in prompt for word in ("SLEEP", "HANG", "CHILD")):
+    if any(word in prompt for word in ("SLEEP", "HANG", "CHILD", "DETACH")):
         time.sleep(60)
     if "NORESULT" in prompt:
         print("boom: something broke in " + here, file=sys.stderr)

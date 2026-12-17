@@ -179,6 +179,31 @@ class ControlTests(Base):
         again = await self.data(server, "cancel_task", task_id=task_id)
         self.assertIn("already finished", again["message"])
 
+    @unittest.skipUnless(POSIX, "SIGINT")
+    async def test_cancel_that_only_detaches_says_so(self):
+        _, server = self.make()
+        task_id = await self.running(server, "DETACH")
+        c = await self.data(server, "cancel_task", task_id=task_id)
+        self.assertEqual(c["state"], "cancelled")
+        self.assertIn("detached", c["message"])
+        self.assertIn("/stop", c["message"])
+        r = await self.data(server, "task_result", task_id=task_id)
+        self.assertEqual((r["state"], r["reason"], r["exit_code"]), ("cancelled", "detached", 130))
+        notes = " ".join(r["notes"])
+        self.assertIn("cancel_task", notes)
+        self.assertIn("may still be working", notes)
+        status = await self.data(server, "task_status", task_id=task_id)
+        self.assertEqual(status["reason"], "detached")
+        self.assertIn("/stop", status["last_log_lines"][-1])
+        self.assertEqual(self.meta(task_id)["stopped_by"], "cancelled")
+
+    @unittest.skipUnless(POSIX, "SIGINT")
+    async def test_timeout_that_only_detaches_says_so(self):
+        _, server = self.make(task_timeout_minutes=0.03)  # 1.8 s
+        r = await self.finish(server, await self.start(server, "DETACH"))
+        self.assertEqual((r["state"], r["reason"]), ("failed", "detached"))
+        self.assertIn("the time limit", " ".join(r["notes"]))
+
     @unittest.skipUnless(POSIX, "signals and process groups")
     async def test_cancel_escalates_when_sigint_is_ignored(self):
         _, server = self.make(cancel_grace_seconds=0.3)
