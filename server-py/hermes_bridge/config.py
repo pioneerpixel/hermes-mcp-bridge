@@ -47,6 +47,16 @@ class AuthSettings:
 
 
 @dataclass(frozen=True)
+class AuditSettings:
+    """Optional append-only audit log. An empty file means it is off."""
+    file: str = ""
+
+    @property
+    def enabled(self) -> bool:
+        return bool(self.file)
+
+
+@dataclass(frozen=True)
 class Config:
     # Allowed repo name -> its path on the Hermes machine.
     repos: dict[str, str] = field(default_factory=dict)
@@ -60,6 +70,7 @@ class Config:
     workspaces: dict[str, str] = field(default_factory=dict)
     run: RunSettings = field(default_factory=RunSettings)
     auth: AuthSettings = field(default_factory=AuthSettings)
+    audit: AuditSettings = field(default_factory=AuditSettings)
 
     @property
     def allowed_repos(self) -> frozenset[str]:
@@ -116,6 +127,26 @@ def _paths(data: dict, section: str) -> dict[str, str]:
     return {name: expand_path(path) for name, path in table.items()}
 
 
+def _audit_settings(data: dict, targets: dict[str, str], runs_dir: str) -> AuditSettings:
+    section = data.get("audit", {})
+    unknown = set(section) - {"file"}
+    if unknown:  # a typo here would silently leave the log off
+        raise ValueError("[audit] unknown keys: " + ", ".join(sorted(unknown)))
+    value = section.get("file", "")
+    if not isinstance(value, str):
+        raise ValueError("[audit] file must be a path string")
+    if not value:
+        return AuditSettings()
+    audit = Path(expand_path(value)).resolve()
+    # Hermes can write inside its targets and its run folders, so the log must not live there.
+    for where in [*targets.values(), runs_dir]:
+        place = Path(expand_path(where)).resolve()
+        if audit == place or place in audit.parents:
+            raise ValueError("[audit] file must be outside every repo, workspace and the runs folder, "
+                             "where Hermes could edit it")
+    return AuditSettings(str(audit))
+
+
 def load_config(path: str | Path | None = None) -> Config:
     path = Path(path or os.environ.get("HERMES_BRIDGE_CONFIG") or DEFAULT_PATH)
     with path.open("rb") as f:
@@ -141,6 +172,7 @@ def load_config(path: str | Path | None = None) -> Config:
     hermes = dict(data.get("hermes", {}))
     if isinstance(hermes.get("runs_dir"), str):
         hermes["runs_dir"] = expand_path(hermes["runs_dir"])
+    audit = _audit_settings(data, {**repos, **workspaces}, hermes.get("runs_dir", "runs"))
     return Config(
         backend=backend,
         hermes=hermes,
@@ -149,6 +181,7 @@ def load_config(path: str | Path | None = None) -> Config:
         run=_run_settings(hermes),
         auth=AuthSettings(str(auth.get("bearer_token_env", "")),
                           expand_path(str(auth.get("bearer_token_file", "")))),
+        audit=audit,
         host=str(server.get("host", "127.0.0.1")),
         port=int(server.get("port", 8000)),
         shutdown_timeout=shutdown_timeout,

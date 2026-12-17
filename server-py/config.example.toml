@@ -68,6 +68,13 @@ port = 8000
 # them and exit. Open MCP streams would otherwise keep the server from stopping.
 shutdown_timeout = 5
 
+# Optional append-only audit log (JSON Lines, UTC): every tool call with its arguments,
+# caller and outcome, and every Hermes run started, stopped or finished. Off unless set.
+# The file must be outside every repo, workspace and the runs folder, in a folder that
+# exists. Check it with: python3 -m hermes_bridge.audit verify <FILE>
+# [audit]
+# file = "<PATH_OUTSIDE_REPOS_AND_RUNS>/bridge-audit.jsonl"
+
 # Optional shared bearer token. Off unless one of these is set. Use one, not both.
 # The token itself never goes in this file, and the token file must be outside the repo.
 # [auth]

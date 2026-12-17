@@ -8,22 +8,25 @@ Run:  python3 -m hermes_bridge.server
 # No `from __future__ import annotations` here: the tools' type hints use repo_help,
 # a local built from the allowlist, and the SDK can only read it if hints aren't strings.
 
+import functools
+import inspect
 import logging
 import os
 import re
 import signal
 import sys
+import time
 from datetime import date, datetime, timezone
 from typing import Annotated, Literal
 
 import uvicorn
 from pydantic import BaseModel, Field
 
-from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver import Context, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
 
-from . import guards, handoff
+from . import audit as audit_log, guards, handoff
 from .auth import BearerAuth, load_token
 from .backend import FINISHED, FakeHermesBackend, HermesBackend, TaskInfo, TaskState
 from .config import Config, load_config
@@ -140,9 +143,57 @@ class DevlogResult(BaseModel):
     text: str = Field(description="The entries as '## YYYY-MM-DD' sections, oldest first. Empty unless status is ok.")
 
 
-def build_server(config: Config, backend: HermesBackend | None = None) -> MCPServer:
+def caller_info(ctx: Context, config: Config) -> dict:
+    """Who is calling, as far as the server can tell. Client-supplied values (client name,
+    User-Agent) are recorded as claims, not identity."""
+    info: dict = {"auth": "bearer" if config.auth.enabled else "none"}
+    try:
+        rc = ctx.request_context
+        request = rc.request
+        client = getattr(request, "client", None)
+        info["client_host"] = getattr(client, "host", None)
+        headers = getattr(request, "headers", None)
+        info["user_agent"] = headers.get("user-agent") if headers else None
+        info["mcp_session_id"] = rc.session_id
+        params = ctx.session.client_params
+        if params is not None and params.client_info is not None:
+            info["client"] = f"{params.client_info.name} {params.client_info.version}"
+    except Exception:  # noqa: BLE001 - never let the audit break a tool call
+        pass
+    return info
+
+
+def build_server(config: Config, backend: HermesBackend | None = None, audit=None) -> MCPServer:
     """Build the server. Tests pass their own backend; main() uses the fake for now."""
     backend = backend or FakeHermesBackend()
+    audit = audit or audit_log.NullAudit()
+
+    def audited(fn):
+        """Records every call to a tool (arguments, caller, outcome) before returning its result."""
+        sig = inspect.signature(fn)
+
+        @functools.wraps(fn)
+        def wrapper(*args, ctx: Context, **kwargs):
+            started = time.monotonic()
+            record = {"tool": fn.__name__, "arguments": kwargs, "caller": caller_info(ctx, config),
+                      "request_id": str(ctx.request_id) if hasattr(ctx, "request_id") else None}
+            try:
+                result = fn(*args, **kwargs)
+            except Exception as exc:
+                audit.event("tool_call", **record, status="error", error=str(exc) or type(exc).__name__,
+                            task_id=kwargs.get("task_id"), duration_ms=int((time.monotonic() - started) * 1000))
+                raise
+            audit.event("tool_call", **record, status="ok",
+                        task_id=getattr(result, "task_id", None) or kwargs.get("task_id"),
+                        duration_ms=int((time.monotonic() - started) * 1000))
+            return result
+
+        wrapper.__signature__ = sig.replace(parameters=[
+            *sig.parameters.values(),
+            inspect.Parameter("ctx", inspect.Parameter.KEYWORD_ONLY, annotation=Context)])
+        wrapper.__annotations__ = {**fn.__annotations__, "ctx": Context}
+        return wrapper
+
     mcp = MCPServer(name="hermes-bridge", version="0.1.0", instructions=INSTRUCTIONS)
     repo_help = ("Repo name. Allowed: " + ", ".join(sorted(config.allowed_repos)) + "."
                  if config.allowed_repos else "Repo name from the server's allowlist.")
@@ -187,6 +238,7 @@ def build_server(config: Config, backend: HermesBackend | None = None) -> MCPSer
         ),
         annotations=ToolAnnotations(read_only_hint=False, destructive_hint=True, open_world_hint=True),
     )
+    @audited
     def start_task(
         repo: Annotated[str, Field(description=target_help)],
         prompt: Annotated[str, Field(description="What Hermes should do, in plain language.",
@@ -214,6 +266,7 @@ def build_server(config: Config, backend: HermesBackend | None = None) -> MCPSer
         ),
         annotations=READ_ONLY,
     )
+    @audited
     def task_status(task_id: TaskId) -> TaskStatusResult:
         task_id = check_task_id(task_id)
         task = backend.get_task(task_id)
@@ -231,6 +284,7 @@ def build_server(config: Config, backend: HermesBackend | None = None) -> MCPSer
         ),
         annotations=READ_ONLY,
     )
+    @audited
     def task_result(task_id: TaskId) -> TaskResult:
         task_id = check_task_id(task_id)
         r = backend.get_result(task_id)
@@ -250,6 +304,7 @@ def build_server(config: Config, backend: HermesBackend | None = None) -> MCPSer
         description="Recent tasks, newest first, with the current limits.",
         annotations=READ_ONLY,
     )
+    @audited
     def list_tasks(
         limit: Annotated[int, Field(description="How many tasks to return.", ge=1,
                                     le=MAX_LISTED_TASKS)] = DEFAULT_LISTED_TASKS,
@@ -278,6 +333,7 @@ def build_server(config: Config, backend: HermesBackend | None = None) -> MCPSer
         annotations=ToolAnnotations(read_only_hint=False, destructive_hint=False, idempotent_hint=True,
                                     open_world_hint=False),
     )
+    @audited
     def cancel_task(task_id: TaskId) -> CancelResult:
         task_id = check_task_id(task_id)
         cancelled = backend.cancel_task(task_id)
@@ -322,6 +378,7 @@ def build_server(config: Config, backend: HermesBackend | None = None) -> MCPSer
         ),
         annotations=READ_ONLY,
     )
+    @audited
     def read_devlog(
         repo: Annotated[str, Field(description=repo_help)],
         since: Annotated[date | None, Field(description="First day to include, YYYY-MM-DD.")] = None,
@@ -365,7 +422,7 @@ def build_server(config: Config, backend: HermesBackend | None = None) -> MCPSer
     return mcp
 
 
-def make_backend(config: Config) -> HermesBackend:
+def make_backend(config: Config, audit=None) -> HermesBackend:
     """Picks the backend named in config. This is the one place it gets chosen;
     build_server() just takes whatever it's given."""
     h = config.hermes
@@ -373,13 +430,14 @@ def make_backend(config: Config) -> HermesBackend:
         from .hermes_oneshot import HermesOneshotBackend
         return HermesOneshotBackend(repos=config.repos, runs_dir=h.get("runs_dir", "runs"),
                                     command=h.get("command"), devlog_file=h.get("devlog_file", "DEVLOG.md"),
-                                    workspaces=config.workspaces, settings=config.run)
+                                    workspaces=config.workspaces, settings=config.run,
+                                    audit=audit)
     # A command that turns approvals off is refused whichever backend is picked.
     guards.enforce(list(h.get("command") or []), dict(os.environ), config.run.profiles)
     return FakeHermesBackend()
 
 
-def make_http_server(server: MCPServer, config: Config) -> uvicorn.Server:
+def make_http_server(server: MCPServer, config: Config, audit=None) -> uvicorn.Server:
     """Wraps the MCP app in uvicorn with a bounded graceful shutdown.
 
     MCPServer.run("streamable-http") takes no shutdown option, and plain uvicorn
@@ -392,7 +450,7 @@ def make_http_server(server: MCPServer, config: Config) -> uvicorn.Server:
     # Streamable HTTP: one endpoint (/mcp) that takes JSON-RPC over POST.
     app = server.streamable_http_app(host=config.host)
     if config.auth.enabled:
-        app = BearerAuth(app, load_token(config.auth))
+        app = BearerAuth(app, load_token(config.auth), audit)
     return uvicorn.Server(
         uvicorn.Config(
             app,
@@ -431,17 +489,23 @@ def main() -> None:
     log = logging.getLogger("hermes_bridge")
     try:
         config = load_config()
-        backend = make_backend(config)
-        getattr(backend, "output_format", None)  # detect now, so the log shows it at startup
+        audit = audit_log.open_audit(config.audit.file)
+        backend = make_backend(config, audit)
+        output_format = getattr(backend, "output_format", None)  # detect now, so the log shows it
         for warning in check_devlogs(config, backend):
             log.warning(warning)
-        http = make_http_server(build_server(config, backend), config)
+        http = make_http_server(build_server(config, backend, audit), config, audit)
     except ValueError as exc:  # bad config, a guard hit, or auth without a token
         log.error("not starting: %s", exc)
         sys.exit(2)
     r = config.run
-    log.info("auth: %s; limits: %d at once, %d a day, %g min each; repos: %s; workspaces: %s",
-             "on" if config.auth.enabled else "off", r.max_concurrent_tasks, r.daily_task_cap,
+    audit.event("server_start", version="0.1.0", commit=audit_log.git_commit(), pid=os.getpid(),
+                backend=config.backend, output_format=output_format, auth=config.auth.enabled,
+                repos=sorted(config.repos), workspaces=sorted(config.workspaces),
+                limits={"max_concurrent": r.max_concurrent_tasks, "daily_cap": r.daily_task_cap,
+                        "task_timeout_minutes": r.task_timeout_minutes})
+    log.info("audit: %s; auth: %s; limits: %d at once, %d a day, %g min each; repos: %s; workspaces: %s",
+             "on" if config.audit.enabled else "off", "on" if config.auth.enabled else "off", r.max_concurrent_tasks, r.daily_task_cap,
              r.task_timeout_minutes, ", ".join(sorted(config.repos)) or "none",
              ", ".join(sorted(config.workspaces)) or "none")
 
@@ -459,6 +523,7 @@ def main() -> None:
         http.run()
     finally:
         backend.shutdown()
+        audit.event("server_stop")
 
 
 if __name__ == "__main__":

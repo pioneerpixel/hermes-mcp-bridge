@@ -54,8 +54,9 @@ def load_token(auth: AuthSettings) -> str:
 class BearerAuth:
     """ASGI middleware: HTTP requests need `Authorization: Bearer <token>`."""
 
-    def __init__(self, app, token: str):
+    def __init__(self, app, token: str, audit=None):
         self.app = app
+        self._audit = audit
         self._expected = hashlib.sha256(token.encode()).digest()
         self._last_log = -LOG_EVERY_SECONDS
 
@@ -71,6 +72,9 @@ class BearerAuth:
     async def __call__(self, scope, receive, send):
         if scope["type"] == "lifespan" or (scope["type"] == "http" and self._allowed(scope)):
             return await self.app(scope, receive, send)
+        if self._audit is not None:  # every rejection, never the header or token
+            self._audit.event("auth_rejected", client_host=(scope.get("client") or [None])[0],
+                              scope=scope["type"])
         now = time.monotonic()
         if now - self._last_log >= LOG_EVERY_SECONDS:
             self._last_log = now
