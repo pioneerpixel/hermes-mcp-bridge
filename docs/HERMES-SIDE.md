@@ -196,6 +196,14 @@ Still not confirmed:
 - How a command blocked by `single_query_mode: deny` shows up in the events.
 - Where your devlog skill writes and in what format.
 
+## Audit
+
+With `[audit]` set, the bridge keeps an append-only, hash-chained record of every tool
+call and every Hermes run it starts, stops or finishes (`server-py/README.md`, "Audit
+log"). It joins to each run's own files under `runs/<task_id>/` by `task_id`. Hermes keeps
+its own session history and logs (`hermes sessions export`, `hermes logs`; see the
+Sessions and CLI pages below), which the bridge neither reads nor changes.
+
 ## Sources
 
 - CLI commands: https://hermesagent.com/docs/reference/cli-commands

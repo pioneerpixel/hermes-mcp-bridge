@@ -33,6 +33,7 @@ from datetime import date
 from pathlib import Path
 
 from . import guards, stream_json
+from .audit import NullAudit
 from .backend import FINISHED, ResultInfo, TaskInfo, TaskRefused, TaskState
 from .config import RunSettings, expand_path
 
@@ -56,6 +57,7 @@ GATEWAY_SOURCES = ("acp", "cli", "gui", "oneshot", "tool", "tui")
 # stop the turn: it prints this on stderr, exits 130 and leaves the turn running. Only
 # /stop in that Hermes session (session.interrupt) stops it.
 DETACH_MARKER = "accepted work continues at the gateway"
+STOP_SOURCE = {"cancelled": "cancel", "timed_out": "timeout", "server_shutdown": "shutdown"}
 STOPPED_BY = {"cancelled": "cancel_task", "timed_out": "the time limit",
               "server_shutdown": "the bridge shutting down"}
 DETACH_NOTE = ("Hermes detached instead of stopping: {by} ended the Hermes process the bridge "
@@ -117,7 +119,9 @@ class _Run:
 class HermesOneshotBackend:
     def __init__(self, repos: dict[str, str], runs_dir: str | Path,
                  command: list[str] | None = None, devlog_file: str = "DEVLOG.md", *,
-                 workspaces: dict[str, str] | None = None, settings: RunSettings | None = None):
+                 workspaces: dict[str, str] | None = None, settings: RunSettings | None = None,
+                 audit=None):
+        self._audit = audit or NullAudit()
         rel = Path(devlog_file)
         if not devlog_file or rel.is_absolute() or ".." in rel.parts:
             raise ValueError("devlog_file must be a path inside the repo, like DEVLOG.md")
@@ -206,6 +210,8 @@ class HermesOneshotBackend:
                 meta.update(state="failed", reason="server_restarted", note=RESTART_NOTE,
                             ended_at=time.time())
                 self._write_meta(self._runs / task_id, meta)
+                self._audit.event("run_swept", task_id=task_id, target=meta.get("repo"),
+                                  state="failed", reason="server_restarted")
 
     # --- tasks -------------------------------------------------------------
 
@@ -268,6 +274,8 @@ class HermesOneshotBackend:
                                "output_format": self.output_format, "argv": argv, "pid": proc.pid,
                                "state": "running", "reason": None, "exit_code": None,
                                "started_at": time.time()})
+        self._audit.event("run_started", task_id=task_id, target=name, kind=kind, profile=profile,
+                          argv=argv, pid=proc.pid, output_format=mode)
         active = self._active[task_id] = _Run(proc, run)
         threading.Thread(target=self._supervise, args=(task_id, active), daemon=True,
                          name=f"supervise-{task_id[:8]}").start()
@@ -305,6 +313,9 @@ class HermesOneshotBackend:
             reason = "detached"
         meta.update(state=state, reason=reason, exit_code=code, ended_at=time.time())
         self._write_meta(run.path, meta)
+        self._audit.event("run_finished", task_id=task_id, target=meta.get("repo"), state=state,
+                          reason=reason, exit_code=code, stopped_by=meta.get("stopped_by"),
+                          duration_s=round(meta["ended_at"] - meta.get("started_at", meta["ended_at"]), 1))
         del self._active[task_id]
         run.done.set()
 
@@ -323,6 +334,8 @@ class HermesOneshotBackend:
             if run.stopper is None:
                 if run.proc.poll() is None:  # already over: keep its own outcome
                     run.stop_reason = reason
+                self._audit.event("run_stop_requested", task_id=run.path.name,
+                                  by=STOP_SOURCE.get(reason, reason), already_exited=run.proc.poll() is not None)
                 # SIGINT first: Hermes treats it as Ctrl-C and still writes a result record.
                 steps = steps or [("SIGINT", self._settings.cancel_grace_seconds), ("SIGTERM", TERM_WAIT)]
                 run.stopper = threading.Thread(target=stop_group, args=(run.proc, steps), daemon=True)

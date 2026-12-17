@@ -22,6 +22,7 @@ server-py/
     stream_json.py     # reads Hermes' stream-json output
     guards.py          # refuses commands that turn approvals off
     auth.py            # optional bearer token
+    audit.py           # optional append-only audit log
     handoff.py         # the template for writing a task prompt
     config.py          # reads config.toml
   tests/               # tests/fake_hermes.py stands in for Hermes
@@ -211,6 +212,53 @@ from opening a browser sign-in).
 
 This is a shared secret checked at the HTTP layer, not MCP's OAuth
 authorization.
+
+## Audit log (off by default)
+
+Set `[audit] file` to keep an append-only record, one JSON object per line, with
+UTC timestamps:
+
+```
+[audit]
+file = "<PATH_OUTSIDE_REPOS_AND_RUNS>/bridge-audit.jsonl"
+```
+
+The folder must exist, and the file can't be inside a repo, a workspace or the
+runs folder, where Hermes could edit it. If the file can't be opened the server
+doesn't start.
+
+| `event` | What it records |
+|---|---|
+| `server_start` | version, git commit if readable, pid, backend, targets, limits, whether auth is on. Written before startup sweeps runs, so any `run_swept` lines follow it |
+| `server_ready` | the Hermes output format detected, host and port |
+| `server_not_started` | why startup failed after the log was opened (bad config, a guard hit, auth without a token) |
+| `server_stop` | the server stopped |
+| `tool_call` | `tool`, the full `arguments`, `caller`, `status` (`ok` or `error`), `error`, `task_id`, `duration_ms` |
+| `run_started` | `task_id`, target, kind, profile, the `argv` Hermes was started with, pid |
+| `run_stop_requested` | `task_id`, `by`: `cancel`, `timeout` or `shutdown` |
+| `run_finished` | `task_id`, state, reason (including `detached`), exit code, duration |
+| `run_swept` | a run found still "running" at startup, marked `server_restarted` |
+| `auth_rejected` | client address, and `left_out_since_last`: the first rejection from an address is written, then at most one line per address every 10 seconds, counting the rejections in between. Never the header or the token. |
+
+`caller` is what the server can tell about the client: `client_host` (the network
+address), `user_agent`, `client` (name and version from the MCP handshake) and
+`mcp_session_id` (null when the transport has no sessions). Apart from the address,
+these are claims by the client, not proof of who it is. `auth` is `bearer`
+when a token is required and `none` when not. Prompts are recorded in full, so the
+file can hold anything you put in a prompt.
+
+Each line has `seq` and `prev`, the SHA-256 of the previous line, so an edited,
+removed or reordered line breaks the chain:
+
+```
+python3 -m hermes_bridge.audit verify <FILE>
+```
+
+This shows tampering; it doesn't prevent it. Anything running as the same user
+(including Hermes) could rewrite the whole file and recompute the chain, so copy the
+file elsewhere and hash it when the record matters. The server never rotates,
+truncates or deletes it. The matching Hermes output for each run is in
+`runs/<task_id>/`, under the same `task_id`.
 
 ## Poke it by hand
 
