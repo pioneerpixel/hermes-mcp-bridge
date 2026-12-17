@@ -48,8 +48,9 @@ python3 -m unittest discover -v
 
 ### Stopping it
 
-Stopping the server also stops any running task (`cancelled`, reason
-`server_shutdown`). Ctrl+C or SIGTERM stops new connections, waits up to `shutdown_timeout`
+Stopping the server also stops the `hermes` process of any running task (`cancelled`,
+reason `server_shutdown`, or `detached` if the turn carries on in the Hermes gateway: see
+"Stopping a run" below). Ctrl+C or SIGTERM stops new connections, waits up to `shutdown_timeout`
 seconds (default 5, in `[server]` of `config.toml`) for open ones, then drops
 them and exits. Without a limit, a client that keeps a stream open, such as
 Claude Code or MCP Inspector, can keep the server from ever exiting. The server
@@ -98,21 +99,43 @@ start_task -- refused (not allowlisted, too many running, daily cap) -> tool err
           -- cancel_task -----------------> cancelled  (reason: cancelled)
           -- server stopped --------------> cancelled  (reason: server_shutdown)
           -- server killed, found later --> failed     (reason: server_restarted)
+
+  any of the three stops above, when Hermes says it detached -> same state, reason: detached
 ```
 
 `queued` only appears with the fake backend, which moves a task one step per
 `task_status` call. A prompt containing `FAIL` ends in `failed` there.
 
-Stopping a run sends SIGINT to the `hermes` process group. Hermes treats it as
-an interrupt: it stops its tools, kills the commands they started, and writes
-its result record (exit code 130). If it hasn't exited after
-`cancel_grace_seconds` (default 10; Hermes needs about 1.5), SIGTERM follows,
-then SIGKILL. Hermes runs tool commands in their own process groups, so only its
-own interrupt reaches them: the later signals don't. If Hermes runs the turn in
-its gateway, the gateway's own handling decides when the turn stops. The bridge
-marks the task `cancelled` when the `hermes` process exits. Files Hermes already
-changed stay changed. Under systemd the default `KillMode=control-group` stops
-anything left in the bridge's own unit when it stops.
+Stopping a run (cancel, time limit or server shutdown) sends SIGINT to the `hermes`
+process group. If it hasn't exited after `cancel_grace_seconds` (default 10), SIGTERM
+follows, then SIGKILL. The bridge records the outcome when the `hermes` process exits.
+Files Hermes already changed stay changed.
+
+**Cancel and the time limit don't stop a turn that runs in the Hermes gateway.**
+`hermes chat` runs every turn in the gateway; the `hermes` process the bridge starts
+only watches it. On SIGINT that process prints "Detached; accepted work continues at the
+gateway." on stderr and exits with code 130, and the turn keeps going, tool commands
+included, until it ends by itself. Tested on the Pi (Hermes v1.0.0): after `cancel_task`,
+the turn's `sleep 300` was still running under the gateway. The later SIGTERM and SIGKILL
+don't reach it either: the gateway runs tool commands in their own process groups.
+
+When the bridge sees that line, it says so instead of claiming the run stopped:
+
+- `reason` is `detached`; `state` stays `cancelled` (cancel, shutdown) or `failed` (time
+  limit), and `meta.json` keeps the trigger as `stopped_by`;
+- `task_status` and `task_result` carry a note: the turn may still be working and
+  changing files, and only `/stop` in that Hermes session stops it;
+- `cancel_task` says the same in its `message`.
+
+Known gaps until the bridge can stop gateway turns itself:
+
+- A detached turn no longer counts as running, so the bridge can start the next task
+  while it's still working (`max_concurrent_tasks` doesn't cover it).
+- To stop it, send `/stop` in that Hermes session. There is no `hermes` command for it
+  (checked in the v1.0.0 source); the gateway does it with its `session.interrupt` call.
+
+Under systemd the default `KillMode=control-group` stops anything left in the bridge's
+own unit when it stops; the gateway's turns aren't in that unit.
 
 ### What `task_result` returns
 

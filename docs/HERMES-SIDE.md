@@ -79,9 +79,11 @@ stdout goes to `events.jsonl`, stderr to `stderr.log`, and state and exit code t
 - One-shot runs follow `approvals.single_query_mode`, which defaults to `deny`, so a dangerous
   command is blocked instead of hanging.
 - Cons: a bridge restart ends running tasks, and each task starts a fresh `hermes` process.
-- Stopping: the bridge sends SIGINT, which Hermes treats as an interrupt and passes on so its own
-  tool commands are killed. Those run in their own process groups, so the bridge's later SIGTERM
-  and SIGKILL reach only the `hermes` process, not them, and not a turn running in the gateway.
+- Stopping: the bridge sends SIGINT to the `hermes` process. `hermes chat` runs the turn in the
+  gateway, so SIGINT only detaches ("Detached; accepted work continues at the gateway.", exit
+  130) and the turn carries on. The bridge reports this as reason `detached`. Only `/stop` in that
+  Hermes session (the gateway's `session.interrupt`) stops it; there's no `hermes` command for
+  it. Option B's `POST /v1/runs/{id}/stop` is a possible way for the bridge to stop runs itself.
 
 ### Option B (later): gateway API server
 
@@ -172,17 +174,25 @@ machine, without running a task. Your Pi runs v1.0.0 (2026.9.24), and its `chat 
   from other `tool` sessions by source; use the session ids in `task_result`.
 - The event names and fields listed in section 2. The session id is on `system` and `result`, and
   as a `session_id:` line on stderr.
-- SIGINT and SIGTERM both interrupt the run, which ends with a `result` and exit code 130.
+- SIGINT to `hermes chat` does **not** stop the turn: the client detaches, prints "Detached;
+  accepted work continues at the gateway." on stderr, writes a `result` with exit code 130 and
+  exits. Confirmed on the Pi (v1.0.0, 2026-12-16): after `cancel_task` the turn's tool command was
+  still running under the gateway. `/stop` in the session is the only stop.
 - `hermes -z` sets `HERMES_YOLO_MODE=1` and `HERMES_ACCEPT_HOOKS=1` itself.
 - `chat` also has `--run-budget SECONDS`, Hermes' own wall-clock budget. The bridge enforces its
   own limit and doesn't use it.
 
+Confirmed on the Pi (v1.0.0, 2026-12-16), through the bridge:
+
+- A run end to end: stream-json output, `--in` puts Hermes in the target folder, and
+  `task_result` gets `result_text`, `session_id`, `tool_uses`, `tokens` and `duration_ms`.
+- The turn runs in the gateway, and cancel only detaches (above). An interrupted run's `result`
+  reports 0 tokens, and the interrupted tool call has no `tool_result`.
+
 Still not confirmed:
 
-- That v1.0.0 behaves like the above, apart from `--in`.
-- Whether the gateway runs the turn, and if so that it works in the `--in` folder and stops the
-  turn when the `hermes` process is interrupted.
-- A real run end to end: output, cancel and timeout.
+- That the rest of v1.0.0 behaves like the above.
+- The time limit and a server shutdown with a task running (expected: reason `detached`).
 - How a command blocked by `single_query_mode: deny` shows up in the events.
 - Where your devlog skill writes and in what format.
 

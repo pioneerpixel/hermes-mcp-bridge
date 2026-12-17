@@ -52,6 +52,16 @@ TERM_WAIT = 5  # after SIGTERM, before SIGKILL
 RESTART_NOTE = "server restarted before the run finished"
 # The --source values the Hermes gateway accepts (v1.0.0); any other fails at startup.
 GATEWAY_SOURCES = ("acp", "cli", "gui", "oneshot", "tool", "tui")
+# `hermes chat` runs each turn in the Hermes gateway. On Ctrl-C (SIGINT) the client doesn't
+# stop the turn: it prints this on stderr, exits 130 and leaves the turn running. Only
+# /stop in that Hermes session (session.interrupt) stops it.
+DETACH_MARKER = "accepted work continues at the gateway"
+STOPPED_BY = {"cancelled": "cancel_task", "timed_out": "the time limit",
+              "server_shutdown": "the bridge shutting down"}
+DETACH_NOTE = ("Hermes detached instead of stopping: {by} ended the Hermes process the bridge "
+               "started, but the turn runs in the Hermes gateway and may still be working and "
+               "changing files. To stop it, send /stop to that Hermes session (session_id in "
+               "task_result).")
 
 
 def child_env() -> dict[str, str]:
@@ -288,11 +298,20 @@ class HermesOneshotBackend:
         else:
             state = "succeeded" if code == 0 else "failed"
         meta = self._read_meta(task_id) or {}
-        meta.update(state=state, reason=reason, exit_code=code, ended_at=time.time())
         meta.pop("note", None)
+        if reason in STOPPED_BY and self._detached(run.path):
+            meta.update(stopped_by=reason, note=DETACH_NOTE.format(by=STOPPED_BY[reason]))
+            logger.warning("task %s: Hermes detached; the turn may still run in the gateway", task_id)
+            reason = "detached"
+        meta.update(state=state, reason=reason, exit_code=code, ended_at=time.time())
         self._write_meta(run.path, meta)
         del self._active[task_id]
         run.done.set()
+
+    def _detached(self, run: Path) -> bool:
+        return any(DETACH_MARKER in line
+                   for name in ("stderr.log", "run.log") if (run / name).exists()
+                   for line in self._tail(run / name))
 
     def _reap_all(self) -> None:
         for task_id in list(self._active):
