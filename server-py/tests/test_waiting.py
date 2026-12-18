@@ -31,8 +31,11 @@ class TimedBackend:
 
     def __init__(self):
         self.tasks: dict[str, tuple[TaskInfo, float | None, str]] = {}
+        self.replies: dict[str, str] = {}
 
-    def add(self, task_id=TASK, finish_after=None, end_state="succeeded", state="running"):
+    def add(self, task_id=TASK, finish_after=None, end_state="succeeded", state="running",
+            reply="All done.\nSTATUS: DONE"):
+        self.replies[task_id] = reply
         self.tasks[task_id] = (TaskInfo(task_id, "repo-a", "p", state=state),
                                None if finish_after is None else time.monotonic() + finish_after,
                                end_state)
@@ -51,7 +54,7 @@ class TimedBackend:
         task = self.get_task(task_id)
         if task is None:
             return None
-        return ResultInfo(task_id, task.state, "plain", result_text="All done.\nSTATUS: DONE")
+        return ResultInfo(task_id, task.state, "plain", result_text=self.replies.get(task_id, ""))
 
     def cancel_task(self, task_id):
         task, _, _ = self.tasks[task_id]
