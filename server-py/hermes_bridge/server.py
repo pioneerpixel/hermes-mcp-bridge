@@ -28,7 +28,10 @@ from mcp.server.mcpserver import Context, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
 
+import anyio.to_thread
+
 from . import audit as audit_log, guards, handoff, waiting
+from .outcome import Outcome, outcome_note, parse_outcome
 from .auth import BearerAuth, load_token
 from .backend import FINISHED, FakeHermesBackend, HermesBackend, TaskInfo, TaskState
 from .config import Config, load_config
@@ -46,7 +49,9 @@ MAX_WAIT_SECONDS = 900
 INSTRUCTIONS = (
     "Drives the user's own Hermes Agent. Use start_task to hand Hermes a job in an allowed "
     "repo or workspace, then call wait_task (call it again while finished is false), then "
-    "task_result for the final answer. Jobs can take many minutes. Use list_tasks "
+    "task_result for the final answer. Trust `outcome` (done, partial, blocked or missing, "
+    "from the STATUS line of the final reply), not just `state`, which only says whether the "
+    "process exited cleanly. Jobs can take many minutes. Use list_tasks "
     "to see recent runs and limits, cancel_task to stop one, and read_devlog to see what "
     "Hermes has recorded about a repo. A reason of 'detached' means the bridge stopped "
     "watching but Hermes may still be working: tell the user, and don't start another task "
@@ -63,9 +68,16 @@ class StartTaskResult(BaseModel):
     task_id: str = Field(description="Id to pass to task_status.")
 
 
+OUTCOME_HELP = ("null until the task is final, then done, partial, blocked or missing, from the STATUS line "
+                "of the final reply. `state` only says whether the process exited cleanly; a run that gave "
+                "up can still be 'succeeded'.")
+
+
 class TaskStatusResult(BaseModel):
     task_id: str
     state: TaskState = Field(description="queued, running, succeeded, failed or cancelled.")
+    outcome: Outcome | None = Field(default=None, description=OUTCOME_HELP)
+    note: str | None = Field(default=None, description="A warning, e.g. a task that finished without a STATUS line.")
     last_log_lines: list[str] = Field(description=f"Up to {MAX_LOG_LINES} most recent log lines, oldest first.")
     reason: str | None = Field(default=None, description="Why it ended, if not by itself: cancelled, "
                                                          "timed_out, server_restarted, server_shutdown, "
@@ -97,6 +109,8 @@ class TaskResult(BaseModel):
     task_id: str
     state: TaskState
     finished: bool = Field(description="False means the values are partial; poll task_status.")
+    outcome: Outcome | None = Field(default=None, description=OUTCOME_HELP)
+    note: str | None = Field(default=None, description="A warning, e.g. a task that finished without a STATUS line.")
     reason: str | None
     exit_code: int | None
     output_format: Literal["stream-json", "plain"]
@@ -117,6 +131,7 @@ class TaskListItem(BaseModel):
     kind: Literal["repo", "workspace"]
     profile: str | None
     state: TaskState
+    outcome: Outcome | None = Field(default=None, description=OUTCOME_HELP)
     reason: str | None
     exit_code: int | None
     started_at: str | None = Field(description="UTC, ISO 8601.")
@@ -228,6 +243,17 @@ def build_server(config: Config, backend: HermesBackend | None = None, audit=Non
         wrapper.__annotations__ = {**fn.__annotations__, "ctx": Context}
         return wrapper
 
+    outcomes: dict[str, str] = {}  # task_id -> outcome, kept once a task is final
+
+    def outcome_of(task_id: str, state: str) -> tuple[Outcome | None, str | None]:
+        """(outcome, note) for a task; (None, None) until it is final. Read from the reply once, then kept."""
+        if state not in FINISHED:
+            return None, None
+        if task_id not in outcomes:
+            result = backend.get_result(task_id)
+            outcomes[task_id] = parse_outcome(result.result_text if result else "")
+        return outcomes[task_id], outcome_note(state, outcomes[task_id])
+
     mcp = MCPServer(name="hermes-bridge", version="0.1.0", instructions=INSTRUCTIONS)
     repo_help = ("Repo name. Allowed: " + ", ".join(sorted(config.allowed_repos)) + "."
                  if config.allowed_repos else "Repo name from the server's allowlist.")
@@ -306,7 +332,8 @@ def build_server(config: Config, backend: HermesBackend | None = None, audit=Non
         task = backend.get_task(task_id)
         if task is None:
             raise ToolError(f"No task with id {task_id}")
-        return TaskStatusResult(task_id=task.task_id, state=task.state,
+        outcome, note = outcome_of(task.task_id, task.state)
+        return TaskStatusResult(task_id=task.task_id, state=task.state, outcome=outcome, note=note,
                                 last_log_lines=task.log[-MAX_LOG_LINES:], reason=task.reason)
 
     @mcp.tool(
@@ -340,8 +367,10 @@ def build_server(config: Config, backend: HermesBackend | None = None, audit=Non
             raise ToolError(str(exc)) from exc
         if task is None:
             raise ToolError(f"No task with id {task_id}")
-        return WaitTaskResult(task_id=task.task_id, state=task.state, last_log_lines=task.log[-MAX_LOG_LINES:],
-                              reason=task.reason, finished=finished, waited_seconds=round(waited, 1))
+        outcome, note = await anyio.to_thread.run_sync(outcome_of, task.task_id, task.state)
+        return WaitTaskResult(task_id=task.task_id, state=task.state, outcome=outcome, note=note,
+                              last_log_lines=task.log[-MAX_LOG_LINES:], reason=task.reason,
+                              finished=finished, waited_seconds=round(waited, 1))
 
     @mcp.tool(
         title="Get a Hermes task's result",
@@ -358,8 +387,10 @@ def build_server(config: Config, backend: HermesBackend | None = None, audit=Non
         r = backend.get_result(task_id)
         if r is None:
             raise ToolError(f"No task with id {task_id}")
+        outcome, note = outcome_of(r.task_id, r.state)
         return TaskResult(
-            task_id=r.task_id, state=r.state, finished=r.state in FINISHED, reason=r.reason,
+            task_id=r.task_id, state=r.state, finished=r.state in FINISHED, outcome=outcome, note=note,
+            reason=r.reason,
             exit_code=r.exit_code, output_format=r.output_format, session_id=r.session_id,
             result_text=r.result_text, result_truncated=r.result_truncated,
             result_chars=r.result_chars, error=r.error,
@@ -382,7 +413,7 @@ def build_server(config: Config, backend: HermesBackend | None = None, audit=Non
             preview = " ".join(t.prompt.split())
             return TaskListItem(
                 task_id=t.task_id, target=t.repo, kind=t.kind, profile=t.profile, state=t.state,
-                reason=t.reason, exit_code=t.exit_code, started_at=iso(t.started_at),
+                outcome=outcome_of(t.task_id, t.state)[0], reason=t.reason, exit_code=t.exit_code, started_at=iso(t.started_at),
                 ended_at=iso(t.ended_at),
                 prompt_preview=preview if len(preview) <= 103 else preview[:100] + "...")
 
@@ -519,9 +550,12 @@ def build_server(config: Config, backend: HermesBackend | None = None, audit=Non
         if task is None:
             return answer(404, {"error": f"No task with id {task_id}"}, error="unknown task")
         waited = round(waited, 1)
-        return answer(200, {"task_id": task.task_id, "state": task.state, "reason": task.reason,
-                            "finished": finished, "waited_seconds": waited},
-                      state=task.state, finished=finished, waited_seconds=waited, timeout=timeout)
+        outcome, note = await anyio.to_thread.run_sync(outcome_of, task.task_id, task.state)
+        return answer(200, {"task_id": task.task_id, "state": task.state, "outcome": outcome,
+                            "reason": task.reason, "note": note, "finished": finished,
+                            "waited_seconds": waited},
+                      state=task.state, outcome=outcome, finished=finished, waited_seconds=waited,
+                      timeout=timeout)
 
     return mcp
 

@@ -18,7 +18,7 @@ from mcp import Client
 
 from hermes_bridge import waiting
 from hermes_bridge.audit import AuditLog
-from hermes_bridge.backend import TaskInfo
+from hermes_bridge.backend import ResultInfo, TaskInfo
 from hermes_bridge.config import AuthSettings, Config
 from hermes_bridge.server import build_server, make_http_server
 from hermes_bridge.waiting import wait_for_task
@@ -46,6 +46,12 @@ class TimedBackend:
             task.state = end_state
             task.reason = "cancelled" if end_state == "cancelled" else None
         return task
+
+    def get_result(self, task_id):
+        task = self.get_task(task_id)
+        if task is None:
+            return None
+        return ResultInfo(task_id, task.state, "plain", result_text="All done.\nSTATUS: DONE")
 
     def cancel_task(self, task_id):
         task, _, _ = self.tasks[task_id]
@@ -178,8 +184,9 @@ class HttpTests(unittest.TestCase):
         code, body, kind = server.get(timeout=30)
         self.assertEqual(code, 200)
         self.assertEqual(kind, "application/json")
-        self.assertEqual((body["task_id"], body["state"], body["finished"], body["reason"]),
-                         (TASK, "succeeded", True, None))
+        self.assertEqual((body["task_id"], body["state"], body["finished"], body["reason"], body["outcome"]),
+                         (TASK, "succeeded", True, None, "done"))
+        self.assertIsNone(body["note"])
         self.assertLess(time.monotonic() - begin, 3)
         self.assertGreater(body["waited_seconds"], 0.5)
 
@@ -277,7 +284,7 @@ class ToolTests(unittest.IsolatedAsyncioTestCase):
             reply = await client.call_tool("wait_task", {"task_id": TASK, "timeout_seconds": 30})
         self.assertFalse(reply.is_error)
         result = reply.structured_content
-        self.assertEqual((result["state"], result["finished"]), ("succeeded", True))
+        self.assertEqual((result["state"], result["finished"], result["outcome"]), ("succeeded", True, "done"))
         self.assertIsInstance(result["waited_seconds"], float)
         self.assertGreater(result["waited_seconds"], 0.5)
         self.assertIn("last_log_lines", result)
