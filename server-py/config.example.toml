@@ -75,6 +75,9 @@ shutdown_timeout = 5
 # [audit]
 # file = "<PATH_OUTSIDE_REPOS_AND_RUNS>/bridge-audit.jsonl"
 
+# Waiting (the wait_task tool and GET /tasks/<id>/wait) needs no keys: it is always on, allows 8 open
+# waits at once, and is covered by the [auth] token below when that is set.
+
 # Optional shared bearer token. Off unless one of these is set. Use one, not both.
 # The token itself never goes in this file, and the token file must be outside the repo.
 # [auth]

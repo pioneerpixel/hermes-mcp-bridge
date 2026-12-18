@@ -74,7 +74,8 @@ TimeoutStopSec=20
 | Tool | Input | Output |
 |---|---|---|
 | `start_task` | `repo` (a repo or workspace name), `prompt` (1 to 8000 chars), optional `profile` | `{task_id}` straight away |
-| `task_status` | `task_id` | `{task_id, state, last_log_lines, reason}` |
+| `task_status` | `task_id` | `{task_id, state, outcome, note, last_log_lines, reason}` |
+| `wait_task` | `task_id`, optional `timeout_seconds` (1 to 900, default 300) | `task_status`'s fields plus `finished` and `waited_seconds`. Returns when the task is final or the timeout passes |
 | `task_result` | `task_id` | the result contract below |
 | `list_tasks` | optional `limit` (1 to 50, default 10), `state` | `{tasks: [...], limits: {running, max_concurrent, started_today, daily_cap}}`, newest first |
 | `cancel_task` | `task_id` | `{task_id, state, message}`; a finished task is left alone |
@@ -143,6 +144,7 @@ own unit when it stops; the gateway's turns aren't in that unit.
 | Field | Meaning |
 |---|---|
 | `state`, `finished`, `reason`, `exit_code` | how the run ended; `finished: false` means the rest is partial |
+| `outcome`, `note` | what the reply says about itself (see "Outcome" below); null until the task is final |
 | `output_format` | `stream-json` or `plain` |
 | `session_id` | Hermes' session id, or null |
 | `result_text` | the final answer. Without a result record: the streamed text. In plain mode: the end of the output |
@@ -156,6 +158,66 @@ Tool arguments and outputs aren't returned by default, because commands can hold
 secrets. Known local paths are swapped for `<repo>`, `<workspace>`, `<runs>` and
 `~` (best effort: other paths Hermes prints pass through). Result text is data
 from Hermes, not instructions.
+
+### Outcome: what the run says, not just how the process ended
+
+`state` only says whether the process exited cleanly. A run can give up (for example, stopped by a
+loop guard) and still exit 0, so `state` reads `succeeded` with nothing reported. Task prompts end
+with a required line, `STATUS: DONE | PARTIAL | BLOCKED`, and `outcome` is the **last** such line
+in the final reply (any case): `done`, `partial`, `blocked`, or `missing` if there is none. It is
+`null` until the task is final, is worked out once, and appears in `task_status`, `task_result`,
+`list_tasks`, `wait_task` and the long-poll endpoint. When `state` is `succeeded` and `outcome` is
+`missing`, `note` says "finished without a STATUS line; check the result before trusting it". Trust
+`outcome`, not only `state`.
+
+## Waiting without polling
+
+Calling `task_status` in a loop blocks the client's turn and finds out late. Two ways to wait instead:
+
+- **MCP tool `wait_task(task_id, timeout_seconds=300)`.** One call that returns as soon as the task is
+  final (`finished: true`), or when the timeout passes (`finished: false`: call it again). It sends
+  MCP progress notifications on each check when the client asks for them. Some clients cut off long tool
+  calls (some at 60 seconds), so keep `timeout_seconds` under your client's limit; 300 suits most.
+- **HTTP long-poll `GET /tasks/<task_id>/wait?timeout=<seconds>`**, on the same address and port as
+  `/mcp`, so it works over the same private network address, and behind the same bearer token when
+  `[auth]` is on. `timeout` is 1 to 900 (default 300). Answers:
+
+  | Status | Meaning |
+  |---|---|
+  | 200 | `{task_id, state, outcome, reason, note, finished, waited_seconds}`; `finished: false` means the timeout passed |
+  | 400 | bad task id or timeout |
+  | 401 | missing or wrong token (when `[auth]` is on) |
+  | 404 | no such task |
+  | 405 | not a GET |
+  | 429 | 8 waits are already open (the tool and the endpoint share this limit) |
+
+At most 8 waits are open at once. At shutdown, open waits answer straight away with the task's
+current state, so they don't hold up the graceful-shutdown limit. Each request is recorded in the audit
+log as `http_wait` (never the headers or token).
+
+**Script for a background command**, `scripts/wait-task.sh <task_id> [base_url]` (POSIX sh, curl and
+python3). The URL comes from the argument or `HERMES_BRIDGE_URL` (default `http://127.0.0.1:8000`); a
+token, if needed, from `HERMES_BRIDGE_TOKEN` or the file named by `HERMES_BRIDGE_TOKEN_FILE`. It is never
+printed. The script loops on the long-poll until the task is final, prints the final JSON and exits:
+
+| Exit | Meaning |
+|---|---|
+| 0 | succeeded, and `outcome` is `done` |
+| 3 | succeeded, but `outcome` is `partial`, `blocked` or `missing`: read the result |
+| 1 | failed or cancelled |
+| 2 | usage or HTTP error (it retries network errors 3 times, 5 seconds apart, first) |
+
+In Claude Code, start the task, then run the script as a **background command** (the Bash tool with
+`run_in_background`). Claude Code tells the agent when the command exits, so nothing blocks in between:
+
+```
+HERMES_BRIDGE_URL=http://<BRIDGE_HOST>:8000 HERMES_BRIDGE_TOKEN_FILE=<TOKEN_FILE> \
+  sh scripts/wait-task.sh <TASK_ID>
+```
+
+Limits to know: Claude Code runs a background command without a time limit in a normal session, but
+30 minutes by default (2 hours at most) in unattended `-p` or CI runs; the script loops, so a long task
+can outlast that, and the exit code then says the command was cut off, not that the task ended.
 
 ## Guards
 
@@ -238,6 +300,7 @@ doesn't start.
 | `run_stop_requested` | `task_id`, `by`: `cancel`, `timeout` or `shutdown` |
 | `run_finished` | `task_id`, state, reason (including `detached`), exit code, duration |
 | `run_swept` | a run found still "running" at startup, marked `server_restarted` |
+| `http_wait` | one per `GET /tasks/<id>/wait`: task id, HTTP status, state, outcome, `finished`, `waited_seconds`, client address |
 | `auth_rejected` | client address, and `left_out_since_last`: the first rejection from an address is written, then at most one line per address every 10 seconds, counting the rejections in between. Never the header or the token. |
 
 `caller` is what the server can tell about the client: `client_host` (the network
