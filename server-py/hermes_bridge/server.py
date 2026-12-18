@@ -45,8 +45,8 @@ MAX_WAIT_SECONDS = 900
 
 INSTRUCTIONS = (
     "Drives the user's own Hermes Agent. Use start_task to hand Hermes a job in an allowed "
-    "repo or workspace, poll task_status until the state is succeeded, failed or cancelled, "
-    "then call task_result for the final answer. Jobs can take many minutes. Use list_tasks "
+    "repo or workspace, then call wait_task (call it again while finished is false), then "
+    "task_result for the final answer. Jobs can take many minutes. Use list_tasks "
     "to see recent runs and limits, cancel_task to stop one, and read_devlog to see what "
     "Hermes has recorded about a repo. A reason of 'detached' means the bridge stopped "
     "watching but Hermes may still be working: tell the user, and don't start another task "
@@ -71,6 +71,12 @@ class TaskStatusResult(BaseModel):
                                                          "timed_out, server_restarted, server_shutdown, "
                                                          "or detached (the bridge stopped watching but "
                                                          "Hermes may still be working).")
+
+
+class WaitTaskResult(TaskStatusResult):
+    finished: bool = Field(description="True once the state is succeeded, failed or cancelled. False means "
+                                       "the timeout passed (or the server is shutting down): call wait_task again.")
+    waited_seconds: float = Field(description="How long this call waited.")
 
 
 class ToolCall(BaseModel):
@@ -173,28 +179,52 @@ def build_server(config: Config, backend: HermesBackend | None = None, audit=Non
     audit = audit or audit_log.NullAudit()
 
     def audited(fn):
-        """Records every call to a tool (arguments, caller, outcome) before returning its result."""
+        """Records every call to a tool (arguments, caller, outcome) before returning its result.
+        Works for sync and async tools alike, with records of the same shape. A tool that
+        declares its own `ctx: Context` parameter gets it; the others never see it."""
         sig = inspect.signature(fn)
+        wants_ctx = "ctx" in sig.parameters
 
-        @functools.wraps(fn)
-        def wrapper(*args, ctx: Context, **kwargs):
-            started = time.monotonic()
+        def begin(ctx, kwargs):
             record = {"tool": fn.__name__, "arguments": kwargs, "caller": caller_info(ctx, config),
                       "request_id": str(ctx.request_id) if hasattr(ctx, "request_id") else None}
-            try:
-                result = fn(*args, **kwargs)
-            except Exception as exc:
-                audit.event("tool_call", **record, status="error", error=str(exc) or type(exc).__name__,
-                            task_id=kwargs.get("task_id"), duration_ms=int((time.monotonic() - started) * 1000))
-                raise
+            return record, time.monotonic(), ({"ctx": ctx} if wants_ctx else {})
+
+        def failed(record, started, kwargs, exc):
+            audit.event("tool_call", **record, status="error", error=str(exc) or type(exc).__name__,
+                        task_id=kwargs.get("task_id"), duration_ms=int((time.monotonic() - started) * 1000))
+
+        def done(record, started, kwargs, result):
             audit.event("tool_call", **record, status="ok",
                         task_id=getattr(result, "task_id", None) or kwargs.get("task_id"),
                         duration_ms=int((time.monotonic() - started) * 1000))
             return result
 
-        wrapper.__signature__ = sig.replace(parameters=[
-            *sig.parameters.values(),
-            inspect.Parameter("ctx", inspect.Parameter.KEYWORD_ONLY, annotation=Context)])
+        if inspect.iscoroutinefunction(fn):
+            @functools.wraps(fn)
+            async def wrapper(*args, ctx: Context, **kwargs):
+                record, started, extra = begin(ctx, kwargs)
+                try:
+                    result = await fn(*args, **kwargs, **extra)
+                except Exception as exc:
+                    failed(record, started, kwargs, exc)
+                    raise
+                return done(record, started, kwargs, result)
+        else:
+            @functools.wraps(fn)
+            def wrapper(*args, ctx: Context, **kwargs):
+                record, started, extra = begin(ctx, kwargs)
+                try:
+                    result = fn(*args, **kwargs, **extra)
+                except Exception as exc:
+                    failed(record, started, kwargs, exc)
+                    raise
+                return done(record, started, kwargs, result)
+
+        params = list(sig.parameters.values())
+        if not wants_ctx:
+            params.append(inspect.Parameter("ctx", inspect.Parameter.KEYWORD_ONLY, annotation=Context))
+        wrapper.__signature__ = sig.replace(parameters=params)
         wrapper.__annotations__ = {**fn.__annotations__, "ctx": Context}
         return wrapper
 
@@ -278,6 +308,40 @@ def build_server(config: Config, backend: HermesBackend | None = None, audit=Non
             raise ToolError(f"No task with id {task_id}")
         return TaskStatusResult(task_id=task.task_id, state=task.state,
                                 last_log_lines=task.log[-MAX_LOG_LINES:], reason=task.reason)
+
+    @mcp.tool(
+        title="Wait for a task",
+        description=(
+            "Wait until a task started with start_task finishes, or the timeout passes. Use this "
+            "instead of calling task_status in a loop. If finished is false, call it again. Some "
+            "clients time out long tool calls, some after only 60 seconds; keep timeout_seconds "
+            "under the client's limit (300 suits clients without a shorter one)."
+        ),
+        annotations=READ_ONLY,
+    )
+    @audited
+    async def wait_task(
+        task_id: TaskId,
+        timeout_seconds: Annotated[int, Field(description="Longest wait, in seconds.", ge=1,
+                                              le=MAX_WAIT_SECONDS)] = DEFAULT_WAIT_SECONDS,
+        *, ctx: Context,
+    ) -> WaitTaskResult:
+        task_id = check_task_id(task_id)
+
+        async def progress(task: TaskInfo, waited: float) -> None:
+            # A no-op unless the client asked for progress (sent a progressToken).
+            await ctx.report_progress(round(waited, 1), timeout_seconds, f"{task.state} after {waited:.0f} s")
+
+        try:
+            with waiting.wait_slot():
+                task, finished, waited = await waiting.wait_for_task(backend, task_id, timeout_seconds,
+                                                                     on_poll=progress)
+        except waiting.TooManyWaits as exc:
+            raise ToolError(str(exc)) from exc
+        if task is None:
+            raise ToolError(f"No task with id {task_id}")
+        return WaitTaskResult(task_id=task.task_id, state=task.state, last_log_lines=task.log[-MAX_LOG_LINES:],
+                              reason=task.reason, finished=finished, waited_seconds=round(waited, 1))
 
     @mcp.tool(
         title="Get a Hermes task's result",

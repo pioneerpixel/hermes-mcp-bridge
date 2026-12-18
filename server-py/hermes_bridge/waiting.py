@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import threading
 import time
+from collections.abc import Awaitable, Callable
 
 import anyio
 
@@ -73,11 +74,16 @@ class wait_slot:
 
 
 async def wait_for_task(backend: HermesBackend, task_id: str, timeout_s: float,
-                        poll_s: float = 1.0) -> tuple[TaskInfo | None, bool, float]:
+                        poll_s: float = 1.0,
+                        on_poll: Callable[[TaskInfo, float], Awaitable[None]] | None = None,
+                        ) -> tuple[TaskInfo | None, bool, float]:
     """Waits until the task is final or `timeout_s` passes.
 
     Returns (task, finished, waited_s). task is None for an unknown id. It returns at once
     if the task is already final, and early, with finished False, at server shutdown.
+    `on_poll(task, waited_s)` runs after each check that finds the task still going; the
+    tool uses it to send MCP progress notifications, which keep some clients' idle timers
+    from expiring.
     """
     started = time.monotonic()
     wake = anyio.Event()
@@ -95,6 +101,8 @@ async def wait_for_task(backend: HermesBackend, task_id: str, timeout_s: float,
             left = timeout_s - waited
             if left <= 0 or _stopping.is_set():
                 return task, False, waited
+            if on_poll is not None:
+                await on_poll(task, waited)
             with anyio.move_on_after(min(poll_s, left)):
                 await wake.wait()  # set only by begin_shutdown()
     finally:

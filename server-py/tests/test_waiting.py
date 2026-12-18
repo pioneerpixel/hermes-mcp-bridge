@@ -14,6 +14,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import anyio
+from mcp import Client
 
 from hermes_bridge import waiting
 from hermes_bridge.audit import AuditLog
@@ -255,6 +256,86 @@ class HttpTests(unittest.TestCase):
         self.assertEqual(waits[0]["client_host"], "127.0.0.1")
         self.assertIn("waited_seconds", waits[0])
         self.assertNotIn("not-checked-here", path.read_text(encoding="utf-8"))
+
+
+class ToolTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        waiting.reset()
+        self.addCleanup(waiting.reset)
+        self.backend = TimedBackend()
+        self.path = Path(tempfile.mkdtemp()) / "audit.jsonl"
+        config = Config(repos={"repo-a": "/tmp/repo-a"})
+        self.server = build_server(config, self.backend, AuditLog(self.path))
+
+    def records(self):
+        return [json.loads(line) for line in self.path.read_text(encoding="utf-8").splitlines()]
+
+    async def test_wait_task_returns_finished_and_waited_seconds(self):  # (g)
+        self.backend.add(finish_after=1.0)
+        async with Client(self.server) as client:
+            tools = {t.name: t for t in (await client.list_tools()).tools}
+            reply = await client.call_tool("wait_task", {"task_id": TASK, "timeout_seconds": 30})
+        self.assertFalse(reply.is_error)
+        result = reply.structured_content
+        self.assertEqual((result["state"], result["finished"]), ("succeeded", True))
+        self.assertIsInstance(result["waited_seconds"], float)
+        self.assertGreater(result["waited_seconds"], 0.5)
+        self.assertIn("last_log_lines", result)
+        self.assertTrue(tools["wait_task"].annotations.read_only_hint)
+        schema = tools["wait_task"].input_schema
+        self.assertEqual(schema["required"], ["task_id"])
+        self.assertEqual((schema["properties"]["timeout_seconds"]["default"],
+                          schema["properties"]["timeout_seconds"]["minimum"],
+                          schema["properties"]["timeout_seconds"]["maximum"]), (300, 1, 900))
+        self.assertNotIn("ctx", schema["properties"])
+        record = [r for r in self.records() if r["event"] == "tool_call"][-1]
+        self.assertEqual((record["tool"], record["status"], record["task_id"]), ("wait_task", "ok", TASK))
+        self.assertEqual(record["arguments"], {"task_id": TASK, "timeout_seconds": 30})
+        self.assertEqual(set(record), {"ts", "seq", "prev", "event", "tool", "arguments", "caller",
+                                       "request_id", "status", "task_id", "duration_ms"})
+
+    async def test_timeout_and_errors(self):
+        self.backend.add()
+        async with Client(self.server) as client:
+            short = await client.call_tool("wait_task", {"task_id": TASK, "timeout_seconds": 1})
+            unknown = await client.call_tool("wait_task", {"task_id": "f" * 32, "timeout_seconds": 1})
+            bad = await client.call_tool("wait_task", {"task_id": TASK, "timeout_seconds": 901})
+        self.assertEqual((short.structured_content["finished"], short.structured_content["state"]),
+                         (False, "running"))
+        self.assertTrue(unknown.is_error)
+        self.assertTrue(bad.is_error)
+        errors = [r for r in self.records() if r["event"] == "tool_call" and r["status"] == "error"]
+        self.assertEqual(errors[0]["tool"], "wait_task")
+        self.assertIn("No task", errors[0]["error"])
+
+    async def test_progress_is_sent_while_waiting(self):
+        self.backend.add(finish_after=2.5)
+        seen = []
+
+        async def on_progress(progress, total, message):
+            seen.append((progress, total, message))
+
+        async with Client(self.server) as client:
+            reply = await client.call_tool("wait_task", {"task_id": TASK, "timeout_seconds": 30},
+                                           progress_callback=on_progress)
+        self.assertTrue(reply.structured_content["finished"])
+        self.assertGreaterEqual(len(seen), 2)
+        self.assertEqual(seen[0][1], 30)
+        self.assertIn("running", seen[0][2])
+
+    async def test_shares_the_open_wait_limit(self):
+        self.backend.add()
+        slots = [waiting.wait_slot() for _ in range(waiting.MAX_OPEN_WAITS)]
+        for slot in slots:
+            slot.__enter__()
+        try:
+            async with Client(self.server) as client:
+                reply = await client.call_tool("wait_task", {"task_id": TASK, "timeout_seconds": 1})
+        finally:
+            for slot in slots:
+                slot.__exit__(None, None, None)
+        self.assertTrue(reply.is_error)
+        self.assertIn("waits are open", reply.content[0].text)
 
 
 if __name__ == "__main__":

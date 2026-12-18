@@ -23,7 +23,7 @@ class ToolTests(unittest.IsolatedAsyncioTestCase):
     async def test_lists_tools_with_schemas(self):
         async with Client(self.server) as client:
             tools = {t.name: t for t in (await client.list_tools()).tools}
-        self.assertEqual(set(tools), {"start_task", "task_status", "read_devlog",
+        self.assertEqual(set(tools), {"start_task", "task_status", "wait_task", "read_devlog",
                                       "task_result", "list_tasks", "cancel_task"})
         self.assertEqual(tools["start_task"].input_schema["required"], ["repo", "prompt"])
         self.assertTrue(all(t.output_schema for t in tools.values()))
