@@ -1,13 +1,25 @@
 """Waiting for a task without polling: the helper, the HTTP endpoint, the tool and the script."""
 
+import json
+import os
+import tempfile
+import signal
+import socket
 import threading
 import time
 import unittest
+import urllib.error
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 
 import anyio
 
 from hermes_bridge import waiting
+from hermes_bridge.audit import AuditLog
 from hermes_bridge.backend import TaskInfo
+from hermes_bridge.config import AuthSettings, Config
+from hermes_bridge.server import build_server, make_http_server
 from hermes_bridge.waiting import wait_for_task
 
 TASK = "0123456789abcdef0123456789abcdef"
@@ -109,6 +121,140 @@ class HelperTests(unittest.TestCase):
             for s in slots:
                 s.__exit__(None, None, None)
         self.assertEqual(waiting.open_waits(), 0)
+
+
+def free_port() -> int:
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
+class LiveServer:
+    """The real HTTP app (make_http_server) under uvicorn, in a thread of this process."""
+
+    def __init__(self, test, backend, auth=None, audit=None):
+        self.port = free_port()
+        config = Config(repos={"repo-a": "/tmp/repo-a"}, port=self.port, shutdown_timeout=5,
+                        **({"auth": auth} if auth else {}))
+        self.http = make_http_server(build_server(config, backend, audit), config, audit)
+        self.http.config.log_level = "warning"
+        self.thread = threading.Thread(target=self.http.run, daemon=True)
+        self.thread.start()
+        deadline = time.monotonic() + 15
+        while not self.http.started:
+            test.assertLess(time.monotonic(), deadline, "server did not start")
+            time.sleep(0.05)
+        test.addCleanup(self.stop)
+
+    def stop(self):
+        self.http.should_exit = True
+        self.thread.join(10)
+
+    def url(self, task_id=TASK, timeout=None):
+        query = "" if timeout is None else f"?timeout={timeout}"
+        return f"http://127.0.0.1:{self.port}/tasks/{task_id}/wait{query}"
+
+    def get(self, task_id=TASK, timeout=None, method="GET", headers=None):
+        request = urllib.request.Request(self.url(task_id, timeout), method=method, headers=headers or {})
+        try:
+            with urllib.request.urlopen(request, timeout=30) as reply:
+                return reply.status, json.loads(reply.read()), reply.headers.get("content-type")
+        except urllib.error.HTTPError as err:
+            body = err.read()
+            return err.code, json.loads(body) if body else None, err.headers.get("content-type")
+
+
+class HttpTests(unittest.TestCase):
+    def setUp(self):
+        waiting.reset()
+        self.addCleanup(waiting.reset)
+        self.backend = TimedBackend()
+
+    def test_wait_answers_when_the_task_finishes(self):
+        self.backend.add(finish_after=1.0)
+        server = LiveServer(self, self.backend)
+        begin = time.monotonic()
+        code, body, kind = server.get(timeout=30)
+        self.assertEqual(code, 200)
+        self.assertEqual(kind, "application/json")
+        self.assertEqual((body["task_id"], body["state"], body["finished"], body["reason"]),
+                         (TASK, "succeeded", True, None))
+        self.assertLess(time.monotonic() - begin, 3)
+        self.assertGreater(body["waited_seconds"], 0.5)
+
+    def test_timeout_answers_unfinished(self):
+        self.backend.add()
+        code, body, _ = LiveServer(self, self.backend).get(timeout=1)
+        self.assertEqual((code, body["state"], body["finished"]), (200, "running", False))
+
+    def test_bad_requests(self):  # (d)
+        self.backend.add()
+        server = LiveServer(self, self.backend)
+        for task_id, timeout in (("not-a-task", 5), (TASK, 0), (TASK, 901), (TASK, "soon")):
+            code, body, kind = server.get(task_id, timeout)
+            self.assertEqual(code, 400, (task_id, timeout))
+            self.assertIn("error", body)
+            self.assertEqual(kind, "application/json")
+        self.assertEqual(server.get("f" * 32, 5)[0], 404)
+        code, body, _ = server.get(timeout=5, method="POST")
+        self.assertEqual((code, body), (405, {"error": "use GET"}))
+
+    def test_token_is_required_when_auth_is_on(self):  # (e)
+        self.backend.add(state="succeeded")
+        token = "w" * 40
+        os.environ["HERMES_BRIDGE_WAIT_TEST_TOKEN"] = token
+        self.addCleanup(lambda: os.environ.pop("HERMES_BRIDGE_WAIT_TEST_TOKEN"))
+        server = LiveServer(self, self.backend, auth=AuthSettings(bearer_token_env="HERMES_BRIDGE_WAIT_TEST_TOKEN"))
+        self.assertEqual(server.get(timeout=5)[0], 401)
+        self.assertEqual(server.get(timeout=5, headers={"Authorization": "Bearer nope"})[0], 401)
+        code, body, _ = server.get(timeout=5, headers={"Authorization": f"Bearer {token}"})
+        self.assertEqual((code, body["state"]), (200, "succeeded"))
+
+    def test_ninth_concurrent_wait_is_refused(self):  # (f)
+        for n in range(waiting.MAX_OPEN_WAITS):
+            self.backend.add(f"{n:032x}")
+        self.backend.add()
+        server = LiveServer(self, self.backend)
+        with ThreadPoolExecutor(waiting.MAX_OPEN_WAITS) as pool:
+            held = [pool.submit(server.get, f"{n:032x}", 4) for n in range(waiting.MAX_OPEN_WAITS)]
+            deadline = time.monotonic() + 5
+            while waiting.open_waits() < waiting.MAX_OPEN_WAITS:
+                self.assertLess(time.monotonic(), deadline, "the waits did not open")
+                time.sleep(0.05)
+            code, body, _ = server.get(timeout=4)
+            self.assertEqual(code, 429)
+            self.assertIn("error", body)
+            self.assertEqual([f.result()[0] for f in held], [200] * waiting.MAX_OPEN_WAITS)
+        self.assertEqual(server.get(timeout=1)[0], 200)  # places free again
+
+    def test_shutdown_releases_an_open_wait(self):  # (h)
+        self.backend.add()
+        server = LiveServer(self, self.backend)
+        with ThreadPoolExecutor(1) as pool:
+            pending = pool.submit(server.get, TASK, 60)
+            deadline = time.monotonic() + 5
+            while waiting.open_waits() < 1:
+                self.assertLess(time.monotonic(), deadline, "the wait did not open")
+                time.sleep(0.05)
+            begin = time.monotonic()
+            server.http.handle_exit(signal.SIGINT, None)  # what Ctrl+C or SIGTERM calls
+            code, body, _ = pending.result(timeout=10)
+            self.assertLess(time.monotonic() - begin, 2)
+        self.assertEqual((code, body["state"], body["finished"]), (200, "running", False))
+
+    def test_each_request_is_audited_without_headers(self):
+        self.backend.add(state="succeeded")
+        path = Path(tempfile.mkdtemp()) / "audit.jsonl"
+        server = LiveServer(self, self.backend, audit=AuditLog(path))
+        server.get(timeout=5, headers={"Authorization": "Bearer not-checked-here"})
+        server.get("bad", 5)
+        records = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+        waits = [r for r in records if r["event"] == "http_wait"]
+        self.assertEqual([(r["status"], r.get("state"), r.get("finished")) for r in waits],
+                         [(200, "succeeded", True), (400, None, None)])
+        self.assertEqual(waits[0]["client_host"], "127.0.0.1")
+        self.assertIn("waited_seconds", waits[0])
+        self.assertNotIn("not-checked-here", path.read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

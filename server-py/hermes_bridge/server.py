@@ -21,12 +21,14 @@ from typing import Annotated, Literal
 
 import uvicorn
 from pydantic import BaseModel, Field
+from starlette.requests import Request
+from starlette.responses import JSONResponse
 
 from mcp.server.mcpserver import Context, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
 
-from . import audit as audit_log, guards, handoff
+from . import audit as audit_log, guards, handoff, waiting
 from .auth import BearerAuth, load_token
 from .backend import FINISHED, FakeHermesBackend, HermesBackend, TaskInfo, TaskState
 from .config import Config, load_config
@@ -38,6 +40,8 @@ MAX_DEVLOG_ENTRIES = 100
 DEFAULT_LISTED_TASKS = 10
 MAX_LISTED_TASKS = 50
 TASK_ID_RE = re.compile(r"^[0-9a-f]{32}$")
+DEFAULT_WAIT_SECONDS = 300
+MAX_WAIT_SECONDS = 900
 
 INSTRUCTIONS = (
     "Drives the user's own Hermes Agent. Use start_task to hand Hermes a job in an allowed "
@@ -419,6 +423,42 @@ def build_server(config: Config, backend: HermesBackend | None = None, audit=Non
         noun = "entry" if len(entries) == 1 else "entries"
         return result("ok", f"{len(entries)} {noun} from {repo}'s devlog.", entries, everything)
 
+    @mcp.custom_route("/tasks/{task_id}/wait", methods=["GET", "POST", "PUT", "PATCH", "DELETE"])
+    async def http_wait(request: Request) -> JSONResponse:
+        """Long-poll for scripts: answers when the task is final or the timeout passes.
+        It sits behind the same bearer token as /mcp when [auth] is on."""
+        task_id = request.path_params["task_id"].strip().lower()
+        record = {"task_id": task_id, "client_host": request.client.host if request.client else None}
+
+        def answer(status: int, body: dict, **fields) -> JSONResponse:
+            audit.event("http_wait", **record, status=status, **fields)
+            return JSONResponse(body, status_code=status)
+
+        if request.method != "GET":
+            return answer(405, {"error": "use GET"}, error="method " + request.method)
+        if not TASK_ID_RE.fullmatch(task_id):
+            return answer(400, {"error": "task_id should be 32 hex characters, as returned by start_task"},
+                          error="bad task_id")
+        raw = request.query_params.get("timeout", str(DEFAULT_WAIT_SECONDS))
+        try:
+            timeout = float(raw)
+        except ValueError:
+            timeout = float("nan")
+        if not 1 <= timeout <= MAX_WAIT_SECONDS:  # also false for nan
+            return answer(400, {"error": f"timeout must be a number of seconds from 1 to {MAX_WAIT_SECONDS}"},
+                          error="bad timeout")
+        try:
+            with waiting.wait_slot():
+                task, finished, waited = await waiting.wait_for_task(backend, task_id, timeout)
+        except waiting.TooManyWaits as exc:
+            return answer(429, {"error": str(exc)}, error="too many waits")
+        if task is None:
+            return answer(404, {"error": f"No task with id {task_id}"}, error="unknown task")
+        waited = round(waited, 1)
+        return answer(200, {"task_id": task.task_id, "state": task.state, "reason": task.reason,
+                            "finished": finished, "waited_seconds": waited},
+                      state=task.state, finished=finished, waited_seconds=waited, timeout=timeout)
+
     return mcp
 
 
@@ -451,7 +491,7 @@ def make_http_server(server: MCPServer, config: Config, audit=None) -> uvicorn.S
     app = server.streamable_http_app(host=config.host)
     if config.auth.enabled:
         app = BearerAuth(app, load_token(config.auth), audit)
-    return uvicorn.Server(
+    http = uvicorn.Server(
         uvicorn.Config(
             app,
             host=config.host,
@@ -460,6 +500,16 @@ def make_http_server(server: MCPServer, config: Config, audit=None) -> uvicorn.S
             timeout_graceful_shutdown=config.shutdown_timeout,
         )
     )
+    # Open waits (wait_task, GET /tasks/<id>/wait) answer at once when shutdown begins,
+    # rather than holding their connections until the graceful-shutdown limit cancels them.
+    stop_server = http.handle_exit
+
+    def handle_exit(sig, frame):
+        waiting.begin_shutdown()
+        stop_server(sig, frame)
+
+    http.handle_exit = handle_exit
+    return http
 
 
 def setup_logging() -> None:
